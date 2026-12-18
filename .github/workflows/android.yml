@@ -1,0 +1,74 @@
+name: Release Take18
+
+on:
+  push:
+    branches: [master]
+    paths: [version.properties]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: take18-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Install Android SDK packages
+        run: |
+          if [[ ! -f "$ANDROID_HOME/platforms/android-37.0/android.jar" || ! -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0"
+          fi
+      - name: Test, lint and build Take18
+        run: ./gradlew --no-daemon --stacktrace testDebugUnitTest lintRelease assembleRelease
+      - name: Sign and verify the release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.TAKE18_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.TAKE18_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk="$RUNNER_TEMP/Take18.apk"
+          key=$(mktemp "$RUNNER_TEMP/take18.XXXXXXXX")
+          trap 'rm -f -- "$key"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | tr -d '\r\n' | base64 --decode > "$key"
+          unset KEYSTORE_BASE64
+          "$tools/apksigner" sign --ks "$key" --ks-type PKCS12 --ks-key-alias toolkit \
+            --ks-pass env:KEYSTORE_PASSWORD --v4-signing-enabled false \
+            --out "$apk" build/outputs/apk/release/Take18-release-unsigned.apk
+          unset KEYSTORE_PASSWORD
+          cert=$("$tools/apksigner" verify --print-certs "$apk")
+          grep -Fxq 'Signer #1 certificate SHA-256 digest: 9e2db9f3c49f5b57602cff049d0010554c5e18dcf976fe8b3abc6d06dcc383e8' <<< "$cert"
+          version=$(jq -er '.elements[0].versionName' build/outputs/apk/release/output-metadata.json)
+          code=$(jq -er '.elements[0].versionCode' build/outputs/apk/release/output-metadata.json)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$code" =~ ^[1-9][0-9]*$ ]]
+          info=$("$tools/aapt" dump badging "$apk")
+          grep -Fq "package: name='dev.titor.toolkit' versionCode='$code' versionName='$version'" <<< "$info"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Publish Take18.apk on GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists. Update version.properties for a new release."
+            exit 1
+          fi
+          gh release create "$tag" "$RUNNER_TEMP/Take18.apk" --target "$GITHUB_SHA" \
+            --title "Take18 $VERSION" --notes "Download **Take18.apk** below and open it on your Android device." --latest
+          echo "[Download Take18.apk]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/Take18.apk)" >> "$GITHUB_STEP_SUMMARY"

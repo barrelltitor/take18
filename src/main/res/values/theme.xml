@@ -1,0 +1,26 @@
+<resources>
+ <string name="app_name">Take18</string>
+ <color name="logo_background">#151615</color>
+ <style name="Studio" parent="@android:style/Theme.Material.NoActionBar">
+  <item name="android:windowBackground">#191918</item>
+  <item name="android:colorAccent">#D4B886</item>
+  <item name="android:fontFamily">sans</item>
+  <item name="android:navigationBarColor">#191918</item>
+  <item name="android:statusBarColor">#191918</item>
+ </style>
+ <string name="transport">%1$s  %2$d</string>
+ <string name="mix_voice">%1$s  ▾</string>
+ <string name="mix_tempo">%1$d BPM ▾</string>
+ <string name="analyzing">Analyzing…</string>
+ <string name="detect_tempo">Detect from take</string>
+ <string name="percent">%1$d%%</string>
+ <string name="milliseconds">%1$d ms</string>
+ <string name="offline">Offline tempos (%1$d) · Sign in to Fretbook for tabs</string>
+ <string name="versions">Chart versions (%1$d) · Tap a title to open its chart</string>
+ <string name="song_details">%1$s%2$s%3$s</string>
+ <string name="show_bpms">Tempos</string>
+ <string name="show_charts">Fretbook</string>
+ <string name="nav_labels">Show shortcut labels</string>
+ <string name="repeat_mix">Repeat</string>
+ <string name="include_notes">Include attached notes (%1$d)</string>
+</resources>

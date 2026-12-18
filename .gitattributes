@@ -1,0 +1,7 @@
+* text=auto
+gradlew text eol=lf
+*.bat text eol=crlf
+*.yml text eol=lf
+*.pcm binary
+*.jar binary
+*.fig binary

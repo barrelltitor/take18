@@ -1,0 +1,37 @@
+plugins { id 'com.android.application' version '9.1.1' }
+
+def appVersion = new Properties()
+file('version.properties').withInputStream { appVersion.load(it) }
+if (!(appVersion.versionName ==~ /[0-9]+\.[0-9]+\.[0-9]+/) ||
+        !(appVersion.versionCode ==~ /[1-9][0-9]*/) || appVersion.versionCode.toBigInteger() > 2100000000) {
+    throw new GradleException('Expected versionName=x.y.z and a positive Android versionCode in version.properties')
+}
+
+android {
+    namespace 'dev.titor.toolkit'
+    compileSdk 37
+    compileSdkMinor = 0
+    defaultConfig {
+        applicationId 'dev.titor.toolkit'
+        minSdk 26
+        targetSdk 37
+        versionCode appVersion.versionCode.toInteger()
+        versionName appVersion.versionName
+    }
+    buildFeatures { buildConfig true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+        }
+    }
+}
+dependencies {
+    implementation 'androidx.core:core:1.19.0'
+    testImplementation 'junit:junit:4.13.2'
+}
