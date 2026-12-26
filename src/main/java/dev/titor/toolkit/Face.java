@@ -114,20 +114,39 @@ final class Face extends View {
         brush.setLetterSpacing(0);
         label(canvas,marking,desk.MUTED,15,39,false);
         dragCue(canvas,75,-8,61);
+        beatDots(canvas,83);
+        canvas.restore();
+    }
+    private void beatDots(Canvas canvas,int y){
         float stride=min(29f,143f/engine.beats);
         for(int i=0;i<engine.beats;i++){
             boolean live=engine.beat==i;
             float x=(i-(engine.beats-1)*.5f)*stride;
             brush.setColor(live?desk.BRASS:(engine.mask&(1<<i))!=0?desk.TEXT:desk.LINE);
-            canvas.drawCircle(x,83,live?5:3.5f,brush);
+            canvas.drawCircle(x,y,live?5:3.5f,brush);
         }
+    }
+    private boolean shortDial(){
+        return !tuning&&desk.modern&&getHeight()<desk.dp(148);
+    }
+    // Leave room for the beat and practice controls on short screens.
+    private void compactTempo(Canvas canvas,String marking){
+        canvas.save();
+        canvas.translate(-112,0);
+        label(canvas,"B P M",desk.MUTED,12,-4,true);
+        canvas.translate(221,0);
+        label(canvas,marking,desk.MUTED,13,-4,false);
         canvas.restore();
+        label(canvas,Integer.toString(engine.bpm),desk.TEXT,46,6,true);
+        dragCue(canvas,62,-10,24);
+        beatDots(canvas,39);
     }
     private void tempoFace(Canvas canvas){
         int bpm=engine.bpm;
         int count=engine.beats;
         String marking=bpm<60?"Largo":bpm<76?"Adagio":bpm<108?"Andante":bpm<120?"Moderato":bpm<168?"Allegro":"Presto";
         if(engine.silentBar)marking="Keep time";
+        if(shortDial()){compactTempo(canvas,marking);return;}
         if(desk.modern){dial(canvas,marking);return;}
         label(canvas,"BPM",desk.MUTED,12,-71,true);
         readout(canvas,Integer.toString(bpm),104,19);
@@ -146,22 +165,23 @@ final class Face extends View {
     }
 
     private final Path wire=new Path();
-    private void diagram(Canvas c,int target,boolean valid,int cents,double hz){
-        float w=getWidth(),top=desk.dp(106),height=getHeight()-top;
+    private void diagram(Canvas c,int target,boolean valid,double cents,double hz){
+        float w=getWidth(),top=desk.diagramHeader(),height=getHeight()-top;
         int[] notes=desk.strings();
         float step=height/notes.length;
-        boolean centered=valid&&abs(cents)<=3;
-        float unit=min(w/320f,top/106);
+        boolean centered=valid&&abs(cents)<=desk.tolerance;
+        float unit=min(w/320f,top/(desk.compactHeight()?72:106));
+        boolean compact=desk.compactHeight();
         c.save();
         c.translate(w/2,0);c.scale(unit,unit);
         String note=target<0?"—":Signal.name(target,desk.flat());
-        readout(c,note,note.length()>2?47:60,65);
-        String guide=!valid?(desk.lock<0?"Play a string":"Locked"):centered?"In tune":cents<0?"Tune up ↑":"Tune down ↓";
-        label(c,guide,valid?desk.BRASS:desk.MUTED,16,96,true);
+        readout(c,note,compact?36:note.length()>2?47:60,compact?39:65);
+        String guide=!valid?(desk.lock<0?(compact?"Play or tap a string":"Play a string"):"Locked"):centered?"In tune":cents<0?"Tune up ↑":"Tune down ↓";
+        label(c,guide,valid?desk.BRASS:desk.MUTED,16,compact?66:96,true);
         c.translate(-112,0);
-        label(c,valid?String.format(Locale.US,"%+.0f ¢",(double)cents):desk.lock<0?"Auto":"Target",desk.MUTED,15,51,false);
+        label(c,valid?String.format(Locale.US,"%+.1f ¢",cents):desk.lock<0?"Auto":"Target",desk.MUTED,15,compact?33:51,false);
         c.translate(224,0);
-        label(c,hz>0?String.format(Locale.US,"%.1f Hz",hz):target>=0?String.format(Locale.US,"%.1f Hz",Signal.hz(target,desk.reference)):"— Hz",desk.MUTED,14,51,false);
+        label(c,hz>0?String.format(Locale.US,"%.1f Hz",hz):target>=0?String.format(Locale.US,"%.1f Hz",Signal.hz(target,desk.reference)):"— Hz",desk.MUTED,14,compact?33:51,false);
         c.restore();
         float r=min(w*.38f,height*.46f),cy=top+height/2;
         brush.setStyle(Paint.Style.FILL);brush.setColor(desk.modern?desk.TILE:desk.PANEL);c.drawCircle(w/2,cy,r,brush);
@@ -177,7 +197,7 @@ final class Face extends View {
             boolean active=n==target;
             float y=top+step*(i+.5f);
             float x=47*unit;
-            float bend=active&&valid&&!centered?max(-1f,min(1f,cents/50f))*step*.85f:0;
+            float bend=active&&valid&&!centered?max(-1f,min(1f,(float)cents/50f))*step*.85f:0;
             if(desk.modern&&active){
                 brush.setColor(0x24ffaf72);brush.setStyle(Paint.Style.FILL);
                 c.drawRoundRect(0,y-step*.45f,w,y+step*.45f,9*unit,9*unit,brush);
@@ -196,27 +216,44 @@ final class Face extends View {
         int ref=desk.reference;
         double note=hz>0?Signal.note(hz,ref):0;
         int target=desk.lock>=0?desk.lock:hz>0?Signal.nearest(note,desk.strings()):-1;
-        int cents=(int)round(100*(note-target));
-        boolean valid=hz>0&&abs(cents)<=600;
-        boolean centered=valid&&abs(cents)<=3;
+        double exact=100*(note-target);
+        int cents=(int)round(exact);
+        boolean valid=hz>0&&abs(exact)<=600;
+        if(!valid&&desk.lock<0)target=-1;
+        boolean centered=valid&&abs(exact)<=desk.tolerance;
+        if(desk.strobe){
+            label(canvas,target<0?"—":Signal.name(target,desk.flat()),desk.TEXT,50,-51,true);
+            canvas.save();canvas.clipRect(-146,-26,146,26);
+            for(int row=0;row<3;row++){
+                float pitch=36f/(1<<row);
+                float origin=(float)(engine.phase*36);
+                brush.setColor(valid?(centered?desk.BRASS:desk.TEXT):desk.LINE);
+                for(float x=origin-216;x<146;x+=pitch)
+                    canvas.drawRect(x,-25+row*18,x+pitch*.5f,-11+row*18,brush);
+            }
+            canvas.restore();
+            label(canvas,valid?String.format(Locale.US,"%+.1f ¢     %.2f Hz",exact,hz):"Play a note",desk.TEXT,18,59,true);
+            label(canvas,!valid?"":centered?"In tune":exact<0?"Tune up":"Tune down",desk.BRASS,16,87,true);
+            return;
+        }
         if(desk.stringView&&desk.strings().length>0){
-            diagram(canvas,target,valid,cents,hz);
+            diagram(canvas,target,valid,exact,hz);
             return;
         }
         if(desk.modern){
             canvas.save();canvas.translate(0,71);
             arc(canvas,164,215,110,50,-1);
-            float a=(float)toRadians(270+(valid?max(-50,min(50,cents))*1.1:0));
-            brush.setColor(desk.BRASS);brush.setStrokeWidth(3.2f);
+            float a=(float)toRadians(270+(valid?max(-50,min(50,exact))*1.1:0));
+            brush.setColor(valid?desk.BRASS:desk.LINE);brush.setStrokeWidth(3.2f);
             canvas.drawLine((float)cos(a)*165,(float)sin(a)*165,(float)cos(a)*135,(float)sin(a)*135,brush);
             canvas.restore();
             canvas.save();canvas.translate(-131,0);label(canvas,"♭",desk.MUTED,19,3,false);canvas.restore();
             canvas.save();canvas.translate(131,0);label(canvas,"♯",desk.MUTED,19,3,false);canvas.restore();
             String noteLabel=target<0?"—":Signal.name(target,desk.flat());
             label(canvas,noteLabel,desk.TEXT,64,10,true);
-            String state=valid?(centered?"In tune":cents<0?"Tune up":"Tune down"):desk.lock<0?"Play a note":"Play the selected string";
+            String state=valid?(centered?"In tune":cents<0?"Tune up":"Tune down"):engine.mode!=Engine.Mode.TUNE?"Start the microphone":desk.lock<0?"Play a note":"Play the selected string";
             label(canvas,state,valid?desk.BRASS:desk.TEXT,16,45,true);
-            String detail=valid?String.format(Locale.US,"%.1f Hz    %+.0f ¢",hz,(double)cents):
+            String detail=valid?String.format(Locale.US,"%.1f Hz    %+.1f ¢",hz,exact):
                 target>=0?String.format(Locale.US,"Target  %.1f Hz",Signal.hz(target,ref)):"Auto";
             label(canvas,detail,desk.MUTED,14,76,false);
             return;
@@ -243,10 +280,52 @@ final class Face extends View {
         label(canvas,input+(!input.isEmpty()&&!goal.isEmpty()?"   /   ":"")+goal,desk.MUTED,14,87,false);
     }
 
+    // Keep a short pitch trace so the player can see how the attack settles.
+    private final float[] trail=new float[80];
+    private int head,count,previousNote=-1;
+    private long tick;
+    private void trace(Canvas c,float top,float bottom){
+        long now=android.os.SystemClock.uptimeMillis();
+        double hz=engine.pitch;
+        double note=hz>0?Signal.note(hz,desk.reference):0;
+        int target=desk.lock>=0?desk.lock:Signal.nearest(note,desk.strings());
+        if(engine.mode!=Engine.Mode.TUNE){count=0;return;}
+        if(now-tick>=25){
+            if(hz>0&&target!=previousNote){count=0;previousNote=target;}
+            tick=now;
+            trail[head]=hz<=0?Float.NaN:(float)max(-1,min(1,2*(note-target)));
+            head=(head+1)%trail.length;
+            count=min(trail.length,count+1);
+        }
+        float mid=(top+bottom)/2,range=(bottom-top)/2,left=desk.dp(18),right=getWidth()-left;
+        brush.setStyle(Paint.Style.FILL);brush.setColor(desk.LINE);
+        c.drawRect(left,mid-1,right,mid+1,brush);
+        brush.setStrokeWidth(desk.dp(2));brush.setStyle(Paint.Style.STROKE);brush.setColor(desk.BRASS);
+        wire.rewind();
+        boolean gap=true;
+        for(int i=0;i<count;i++){
+            float v=trail[(head-count+i+trail.length)%trail.length];
+            if(Float.isNaN(v)){gap=true;continue;}
+            float x=right-(count-i-1)*(right-left)/(trail.length-1),y=mid-v*range;
+            if(gap)wire.moveTo(x,y);else wire.lineTo(x,y);
+            gap=false;
+        }
+        c.drawPath(wire,brush);
+    }
     @Override protected void onDraw(Canvas canvas){
         if(tuning&&desk.stringView&&desk.strings().length>0){pitchFace(canvas);return;}
         float unit=min(getWidth()/320f,getHeight()/(tuning?240f:desk.modern?230f:200f));
-        canvas.translate(getWidth()/2f,getHeight()/2f);canvas.scale(unit,unit);
+        if(shortDial())unit=min(getWidth()/292f,getHeight()/96f);
+        float center=getHeight()/2f;
+        if(tuning&&desk.modern){
+            float extra=getHeight()-unit*212;
+            if(extra>=desk.dp(68)&&engine.mode==Engine.Mode.TUNE){
+                float band=min(desk.dp(92),extra-desk.dp(16));
+                center-=band/2;
+                trace(canvas,getHeight()-band,getHeight()-desk.dp(16));
+            }else count=0;
+        }
+        canvas.translate(getWidth()/2f,center);canvas.scale(unit,unit);
         if(tuning)pitchFace(canvas);else tempoFace(canvas);
     }
 }

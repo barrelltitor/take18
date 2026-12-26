@@ -15,6 +15,7 @@ import static dev.titor.toolkit.Engine.Mode.*;
 /** Playback survives a stopped or recreated Activity. Only the main thread owns UI references. */
 public final class Toolkit extends Application {
     String library(){return getSharedPreferences("libraries",0).getString("active","");}
+    File takesFolder(){return new File(getFilesDir(),"takes"+library());}
     SharedPreferences store(String name){return getSharedPreferences(name+library(),0);}
     final Handler main=new Handler(Looper.getMainLooper());
     Desk desk;
@@ -97,16 +98,17 @@ public final class Toolkit extends Application {
         String pending=state.getString("pendingFile","");
         if(!pending.isEmpty()){
             int mix=state.getInt("pendingMix",1);
-            File file=new File(new File(getFilesDir(),"takes"),pending);
+            File file=new File(takesFolder(),pending);
             SharedPreferences.Editor change=state.edit().remove("pendingFile").remove("pendingMix");
-            if(file.length()>=2)try{
+            if(file.isFile()&&file.length()>=2)try{
                 JSONArray rows=new JSONArray(state.getString("mix"+mix,"[]"));
                 boolean found=false;
                 for(int i=0;i<rows.length();i++)found|=pending.equals(rows.getJSONArray(i).getString(0));
                 if(!found)rows.put(Studio.encode(new Timeline.Take(file)));
                 change.putString("mix"+mix,rows.toString()).putInt("recovered",mix);
             }catch(JSONException invalid){change.putInt("recovered",-1);}
-            change.apply();
+            // A temporarily missing volume must not erase the only recovery pointer.
+            if(file.isFile())change.apply();
         }
         engine.audio=getSystemService(AudioManager.class);
         engine.repeat=store("desk").getBoolean("repeat",false);

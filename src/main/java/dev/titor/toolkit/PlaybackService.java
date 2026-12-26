@@ -22,6 +22,17 @@ public final class PlaybackService extends Service {
     private AudioFocusRequest focus;
     private PowerManager.WakeLock wake;
     private boolean focused;
+    private long publishedDuration;
+    private int publishedLoop;
+    // The system player extrapolates continuously from the last position. Correct
+    // it at loop boundaries and whenever an edit changes the length of the mix.
+    private final Runnable followTimeline=new Runnable(){
+        public void run(){
+            if(!session.isActive()||engine.mode!=Engine.Mode.PLAY||engine.stopped||engine.paused)return;
+            if(publishedDuration!=engine.duration||publishedLoop!=engine.loops)publishPosition();
+            app.main.postDelayed(this,250);
+        }
+    };
     private final Runnable renew=new Runnable(){
         public void run(){
             if(engine.mode!=Engine.Mode.PLAY||engine.paused||engine.stopped)return;
@@ -53,6 +64,7 @@ public final class PlaybackService extends Service {
             @Override public void onPause(){pause(true);}
             @Override public void onPlay(){pause(false);}
             @Override public void onStop(){engine.stop();}
+            @Override public void onSeekTo(long ms){seekTo(ms*48);}
         });
         focus=new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
@@ -69,8 +81,7 @@ public final class PlaybackService extends Service {
     }
     @Override public int onStartCommand(Intent intent,int flags,int id){
         if(engine.mode!=Engine.Mode.PLAY||engine.stopped){stopSelf(id);return START_NOT_STICKY;}
-        session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,app.title)
-            .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART,cardArtwork).build());
+        publishedDuration=-1;
         session.setActive(true);
         String action=intent==null?null:intent.getAction();
         if("stop".equals(action))engine.stop();
@@ -101,16 +112,37 @@ public final class PlaybackService extends Service {
             if(!focused){engine.stop();if(app.desk!=null)app.desk.toast("Audio is in use.");return;}
         }
         engine.setPaused(paused);
+        app.main.removeCallbacks(followTimeline);
         if(paused)releaseAudio();
-        else if(!wake.isHeld())renew.run();
-        session.setPlaybackState(new PlaybackState.Builder()
-            .setActions(PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_STOP)
-            .setState(paused?PlaybackState.STATE_PAUSED:PlaybackState.STATE_PLAYING,PlaybackState.PLAYBACK_POSITION_UNKNOWN,paused?0:1).build());
+        else{
+            if(!wake.isHeld())renew.run();
+            app.main.postDelayed(followTimeline,250);
+        }
+        publishPosition();
         startForeground(NOTICE,notification());
         if(app.desk!=null)app.desk.studio.updateTransport();
     }
+    void seekTo(long frame){
+        engine.seek(frame);
+        publishPosition();
+    }
+    private void publishPosition(){
+        long duration=engine.duration;
+        if(duration!=publishedDuration){
+            session.setMetadata(new MediaMetadata.Builder().putString(MediaMetadata.METADATA_KEY_TITLE,app.title)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION,duration/48)
+                .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART,cardArtwork).build());
+            publishedDuration=duration;
+        }
+        publishedLoop=engine.loops;
+        boolean paused=engine.paused;
+        session.setPlaybackState(new PlaybackState.Builder()
+            .setActions(PlaybackState.ACTION_SEEK_TO|PlaybackState.ACTION_PLAY|PlaybackState.ACTION_PAUSE|PlaybackState.ACTION_PLAY_PAUSE|PlaybackState.ACTION_STOP)
+            .setState(paused?PlaybackState.STATE_PAUSED:PlaybackState.STATE_PLAYING,engine.position/48,paused?0:1).build());
+    }
     private void releaseAudio(){
         app.main.removeCallbacks(renew);
+        app.main.removeCallbacks(followTimeline);
         if(wake.isHeld())wake.release();
         if(focused)engine.audio.abandonAudioFocusRequest(focus);
         focused=false;

@@ -118,4 +118,50 @@ public class TimelineTest {
             assertEquals(2000,m.end);
         }
     }
+
+    @Test public void liveMuteAndUnmuteEvenForAnInitiallyMutedTake()throws Exception{
+        Timeline.Take a=recording(4000),b=recording(11000);
+        a.pan=-100;b.pan=100;b.muted=true;
+        short[] out=new short[Timeline.BLOCK*2];
+        try(Timeline m=new Timeline(Arrays.asList(a,b),true)){
+            assertEquals(4000,m.end);
+            m.playbackFrames(0,out);
+            assertEquals(0,out[401]);
+            b.muted=false;a.muted=true;
+            m.playbackFrames(480,out);
+            assertEquals(11000,m.end);
+            assertEquals(sample(480),out[0]);assertEquals(0,out[1]);
+            assertEquals(sample(576)/2,out[192]);assertEquals(sample(576)/2,out[193]);
+            assertEquals(0,out[400]);assertEquals(sample(680),out[401]);
+            b.muted=true;
+            m.playbackFrames(960,out);
+            assertEquals(480,m.playbackFrames(1440,out));
+            assertArrayEquals(new short[out.length],out);
+            a.muted=false;
+            m.playbackFrames(1920,out);
+            assertEquals(4000,m.end);
+            assertEquals(sample(2120),out[400]);assertEquals(0,out[401]);
+        }
+    }
+
+    @Test public void changingLevelsRampsAndExportKeepsItsSnapshot()throws Exception{
+        Timeline.Take a=recording(3000),b=recording(9000);
+        b.muted=true;
+        List<Timeline.Take> tracks=Arrays.asList(a,b);
+        short[] out=new short[Timeline.BLOCK*2];
+        try(Timeline playback=new Timeline(tracks,true);Timeline fixed=new Timeline(tracks)){
+            playback.playbackFrames(0,out);
+            a.pan=100;a.gain=50;
+            playback.playbackFrames(480,out);
+            assertEquals(sample(480),out[0]);assertEquals(sample(480),out[1]);
+            assertEquals(sample(504)/2,out[48]);assertEquals(sample(504)*3/4,out[49]);
+            assertEquals(0,out[96]);assertEquals(sample(528)/2,out[97]);
+            a.muted=true;b.muted=false;
+            fixed.read(480,out);
+            assertEquals(sample(500),out[40]);assertEquals(sample(500),out[41]);
+            ByteArrayOutputStream bytes=new ByteArrayOutputStream();fixed.export(bytes);
+            assertEquals(44+3000*2,bytes.size());
+            assertEquals(1,bytes.toByteArray()[22]);
+        }
+    }
 }

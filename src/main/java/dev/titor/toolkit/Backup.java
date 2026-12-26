@@ -94,11 +94,12 @@ final class Backup {
             case "beats" -> value instanceof Integer n&&n>=1&&n<=12;
             case "division" -> value instanceof Integer n&&n>=1&&n<=4;
             case "volume" -> value instanceof Integer n&&n>=0&&n<=100;
+            case "tolerance" -> value instanceof Integer n&&n>=1&&n<=10;
             case "gap" -> value instanceof Integer n&&n>=0&&n<=4;
             case "reference" -> value instanceof Integer n&&n>=420&&n<=460;
             case "project","mixCount" -> value instanceof Integer n&&n>0&&n<=100000;
             case "mask","anchor","preset" -> value instanceof Integer;
-            case "enabled","repeat","phoneMic","askedNotice","stringView","studioLook","navLabels" -> value instanceof Boolean;
+            case "strobe","enabled","repeat","phoneMic","askedNotice","stringView","studioLook","navLabels" -> value instanceof Boolean;
             case "navPins","sessions","tunings" -> value instanceof String;
             default -> key.startsWith("overdub.")?value instanceof Integer:
                 !key.matches("mix[0-9]+")||value instanceof String;

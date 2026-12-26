@@ -21,35 +21,21 @@ final class Signal {
     static double follow(double last,double next){
         return abs(last-next)<.35?last*.65+next*.35:next;
     }
-    // Cumulative normalized difference on low-pass decimated 12 kHz mono frames.
-    static double frequency(float[] frame,double[] diff){
-        double power=0,avg=0;
-        for(float x:frame){power+=x*x;avg+=x;}
-        if(power/frame.length-pow(avg/frame.length,2)<.000003)return 0;
-        double total=0;
-        int n=frame.length-420,best=0;
-        for(int lag=1;lag<420;lag++){
-            double sum=0;
-            for(int i=0;i<n;i++){double d=frame[i]-frame[i+lag];sum+=d*d;}
-            total+=sum;
-            diff[lag]=total==0?1:sum*lag/total;
-            if(lag>8&&diff[lag-1]<.14&&diff[lag]>=diff[lag-1]){
-                best=lag-1;break;
-            }
-        }
-        if(best==0)return 0;
-        double l=diff[best-1],r=diff[best+1],c=diff[best];
-        double denom=2*(l+r-2*c);
-        return 12000.0/(best+(denom>0?(l-r)/denom:0));
-    }
     // Confirm sudden jumps twice and allow two missed frames before blanking the meter.
     static final class PitchFilter {
         private double prior=Double.NaN,candidate=Double.NaN;
         private int misses;
+        void reset(){prior=candidate=Double.NaN;misses=0;}
         double update(double hz){
             double next=hz>0?note(hz,440):Double.NaN;
             if(abs(candidate-next)<.65||abs(prior-next)<.65){
-                prior=follow(prior,next);misses=0;
+                // Follow a deliberate turn of the tuning peg quickly, without
+                // amplifying isolated jitter near the target.
+                double change=next-prior;
+                if(abs(change)>.06&&abs(change)<.35&&abs(candidate-next)<.10
+                        &&(candidate-prior)*change>0)prior+=.65*change;
+                else prior=follow(prior,next);
+                misses=0;
             }else if(++misses>=3)prior=Double.NaN;
             candidate=next;
             return Double.isNaN(prior)?0:hz(prior,440);
@@ -69,7 +55,10 @@ final class Signal {
     }
     static final class Clock {
         private static final short[][][] bank=new short[ClickSamples.PIANO][3][];
-        private double phase;
+        // One subdivision is always MINUTE units. Advance bpm * divisions per
+        // sample; keeping the residual integral avoids drift and late downbeats.
+        private static final int MINUTE=60*RATE;
+        private int remaining;
         int bar=-1;
         private int index,step,release,activeDivisions=1;
         private double gain;
@@ -106,27 +95,33 @@ final class Signal {
             return wave;
         }
         boolean silent(int gap){return gap>0&&bar%(gap+1)==gap;}
-        void reset(){bar=-1;phase=0;step=0;sample=null;}
+        void reset(){bar=-1;remaining=0;step=0;activeDivisions=1;sample=null;}
         // Rejoin the mix timeline when the monitor turns on during a take or loop.
         void align(long frame,Monitor click){
             activeDivisions=click.division;
-            double ticks=(frame-click.anchor)*(double)click.bpm*activeDivisions/(60.0*RATE);
-            long next=(long)ceil(ticks-1e-9);
-            phase=next-ticks;
-            step=(int)floorMod(next,(long)click.beats*activeDivisions);
+            int stride=click.bpm*activeDivisions;
+            // A tick belongs to the first sample on or after its exact time.
+            // Look at the previous sample so a seek directly to that sample
+            // still plays the hit, including on the negative side of an offset.
+            long previous=(frame-click.anchor-1)*stride;
+            long next=floorDiv(previous,(long)MINUTE)+1;
+            remaining=MINUTE-(int)floorMod(previous,(long)MINUTE)-stride;
+            int perBar=click.beats*activeDivisions;
+            step=(int)floorMod(next,(long)perBar);
+            bar=(int)floorDiv(next-1,(long)perBar);
             sample=null;
         }
-        // Fractional sample phase keeps tempo changes independent of UI scheduling.
         int tick(int bpm,int beats,int divisions,int voice,int accentMask){
-            if(phase<=0){
+            if(remaining<=0){
                 // Finish this beat on its original grid. At the boundary retain the
                 // beat number, even when the number of clicks per beat changes.
-                if(divisions!=activeDivisions&&step%activeDivisions==0){
-                    step=step/activeDivisions*divisions;
+                if(step%activeDivisions==0){
+                    int beat=step/activeDivisions;
+                    step=beat>=beats?0:beat*divisions;
+                    remaining=remaining/activeDivisions*divisions;
                     activeDivisions=divisions;
                 }
                 divisions=activeDivisions;
-                step%=beats*divisions;
                 if(step==0)bar++;
                 int beat=step/divisions;
                 int kind=step%divisions!=0?2:(accentMask&(1<<beat))!=0?0:1;
@@ -137,12 +132,12 @@ final class Signal {
                     gain=kind==0?1:kind==1?.74:.38;
                 }
                 release=voice==ClickSamples.PIANO?1680:144;
-                index=0;step++;phase+=1;
+                index=0;step++;remaining+=MINUTE;
             }
-            phase-=bpm*activeDivisions/(60.0*RATE);
+            remaining-=bpm*activeDivisions;
             if(sample==null||index>=sample.length)return 0;
             // Fade the tail before the next subdivision even at high tempos.
-            return (int)(sample[index++]*gain*min(1,max(0,phase*60*RATE/(bpm*activeDivisions*release))));
+            return (int)(sample[index++]*gain*min(1,max(0,remaining/(double)(bpm*activeDivisions*release))));
         }
         int beat(){return max(0,step-1)/activeDivisions;}
     }

@@ -52,24 +52,6 @@ public class SignalTest {
         assertEquals(60,Signal.nearest(60.2,uke));
         assertEquals("E♭2",Signal.name(39,true));
     }
-    @Test public void notes(){
-        for(int i=23;i<=84;i++){
-            double f=Signal.hz(i,440);
-            float[] x=new float[2048];
-            for(int j=0;j<x.length;j++){
-                double p=j*2*Math.PI*f/12000;
-                x[j]=(float)(.6*Math.sin(p)+.22*Math.sin(2*p)+.14*Math.sin(3*p));
-            }
-            double detected=Signal.frequency(x,new double[420]);
-            assertEquals("note "+i,i,Signal.note(detected,440),.08);
-        }
-    }
-    @Test public void silenceAndNoise(){
-        float[] x=new float[2048];assertEquals(0,Signal.frequency(x,new double[420]),0);
-        Random r=new Random(13);
-        for(int j=0;j<x.length;j++)x[j]=r.nextFloat()-.5f;
-        assertEquals(0,Signal.frequency(x,new double[420]),0);
-    }
     @Test public void tuning(){
         assertEquals(40,Signal.nearest(41.8,new int[]{40,45,50}));
         assertEquals(45,Signal.nearest(43.2,new int[]{40,45,50}));
@@ -96,11 +78,48 @@ public class SignalTest {
             c.tick(137,4,3,0,1);
             int b=c.beat();
             if(last!=b){
-                count++;assertEquals(i,count*Signal.RATE*60.0/137,1.1);last=b;
+                count++;assertEquals((count*Signal.RATE*60L+136)/137,i);last=b;
             }
         }
         assertEquals(136,count);
     }
+    @Test public void exactDownbeatsAndMeterChange(){
+        Signal.Clock c=new Signal.Clock();
+        for(int frame=0;frame<144000;frame++){
+            int beat=frame/24000;
+            c.tick(120,frame<79000?4:3,frame<79000?3:2,0,1);
+            // Finish beat four, then start a fresh three-beat measure.
+            assertEquals(beat<4?beat:beat-4,c.beat());
+            assertEquals(beat>=4,c.silent(1));
+        }
+    }
+
+    @Test public void seekingToFractionalClickStillPlaysIt(){
+        int bpm=137,div=3,beats=5,rate=bpm*div;
+        int[] reference=new int[220000];
+        Signal.Clock c=new Signal.Clock();
+        for(int i=0;i<reference.length;i++)reference[i]=c.tick(bpm,beats,div,2,1);
+        for(int tick=0;tick<30;tick++){
+            long hit=(tick*60L*Signal.RATE+rate-1)/rate;
+            for(int lead:new int[]{0,121}){
+                long anchor=11771;
+                Signal.Monitor monitor=new Signal.Monitor(bpm,beats,div,2,1,80,anchor);
+                c.align(anchor+hit-lead,monitor);
+                for(int i=0;i<800;i++){
+                    int actual=c.tick(bpm,beats,div,2,1);
+                    if(i>=lead)assertEquals(reference[(int)hit+i-lead],actual);
+                }
+            }
+        }
+        // A distant seek and an offset beyond the current playhead both keep phase.
+        for(long frame:new long[]{10_000_000_000L,12345}){
+            long base=frame+(frame>12345?-1:1)*60L*Signal.RATE*beats;
+            Signal.Monitor m=new Signal.Monitor(bpm,beats,div,2,1,80,base);
+            c.align(frame,m);
+            for(int i=0;i<800;i++)assertEquals(reference[i],c.tick(bpm,beats,div,2,1));
+        }
+    }
+
     @Test public void samplesAreBounded(){
         for(int v=0;v<7;v++){
             Signal.Clock c=new Signal.Clock();int peak=0;

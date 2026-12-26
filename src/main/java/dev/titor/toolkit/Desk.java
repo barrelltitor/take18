@@ -68,11 +68,12 @@ public final class Desk extends Activity {
         View line=new View(this);line.setBackgroundColor(LINE);parent.addView(line,MATCH,1);
     }
     SharedPreferences prefs;
-    LinearLayout root,body,nav;
+    LinearLayout root,body,nav,mixDock;
     FrameLayout stage;
     int tab,preset,reference,lock=-1;
     Face face;
-    boolean stringView;
+    boolean stringView,strobe;
+    int tolerance;
     PitchPage pitchPage;
     Button transport,inputButton;
     final Handler ui=new Handler(Looper.getMainLooper());
@@ -90,14 +91,17 @@ public final class Desk extends Activity {
             if(engine.mode!=PLAY&&AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(event.getAction()))engine.stop();
         }
     };
+    private Engine.Mode refreshMode;
+    private String displayedRoute;
     private final Runnable refresh=new Runnable(){
         public void run(){
             if(!front)return;
-            if(inputButton!=null)updateInput();
+            refreshMode=engine.mode;
+            if(inputButton!=null&&engine.route!=displayedRoute)updateInput();
             if(face!=null&&engine.mode!=IDLE)face.invalidate();
             if(studio.visible()&&(engine.mode==PLAY||engine.mode==RECORD))studio.refresh();
             if(tab==4)journal.refresh();
-            ui.postDelayed(this,engine.mode==IDLE||engine.paused?300:40);
+            ui.postDelayed(this,engine.mode==IDLE||engine.paused?300:engine.mode==TUNE?16:40);
         }
     };
     public void onCreate(Bundle b){
@@ -111,6 +115,8 @@ public final class Desk extends Activity {
         engine.voice=prefs.getInt("voice",0);engine.division=prefs.getInt("division",1);
         engine.volume=prefs.getInt("volume",75);engine.mask=prefs.getInt("mask",1);
         stringView=prefs.getBoolean("stringView",false);
+        strobe=prefs.getBoolean("strobe",false);
+        tolerance=prefs.getInt("tolerance",3);
         preset=prefs.getInt("preset",1);reference=prefs.getInt("reference",440);
         tuning=new Tuning(this);engine.gap=prefs.getInt("gap",0);
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
@@ -159,13 +165,37 @@ public final class Desk extends Activity {
         if((target==1||target==2||target==PITCH)&&engine.mode==CLICK)engine.stop();
         if(pitchPage!=null){pitchPage.close();pitchPage=null;}
         studio.detach();book.detach();
-        inputButton=null;tab=target;face=null;transport=null;
+        inputButton=null;tab=target;face=null;transport=null;mixDock=null;
         stage.removeAllViews();
         navigation.draw();
         if(tab==PITCH){pitchPage=new PitchPage(this);pitchPage.open();sync();return;}
         if(tab==3){book.open();sync();return;}
         ScrollView scroll=new ScrollView(this);
-        body=column();pad(body,18,10);scroll.addView(body);stage.addView(scroll);
+        body=column();pad(body,18,10);scroll.addView(body);
+        if((tab==1||tab==0||tab==2)&&modern){
+            // Keep transport reachable while scrolling strings, layers or settings.
+            LinearLayout page=column();
+            scroll.setFillViewport(true);
+            page.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1));
+            stage.addView(page);
+            if(tab==2){
+                pad(body,12,6);
+                mixDock=column();pad(mixDock,12,4);
+                rule(page);page.addView(mixDock);
+                studio.draw();
+            }else if(tab==1){
+                pad(body,12,compactHeight()?2:8);
+                tuner();
+                page.addView(listeningBar());
+            }else{
+                if(compactHeight())pad(body,12,2);
+                metronome();
+                LinearLayout footer=row();
+                pad(footer,16,compactHeight()?2:6);expand(footer,transport);page.addView(footer);
+            }
+            sync();return;
+        }
+        stage.addView(scroll);
         switch(tab){
             case 0:metronome();break;
             case 1:tuner();break;
@@ -178,6 +208,11 @@ public final class Desk extends Activity {
     void sync(){
         updateBar();
         boolean running=engine.mode!=IDLE;
+        // Don't wait for the next idle poll when the microphone or transport starts.
+        if(front&&refreshMode!=engine.mode){
+            ui.removeCallbacks(refresh);
+            ui.post(refresh);
+        }
         if(library!=null)library.syncTempo();
         if(transport!=null)transport.setText(tab==1?(engine.mode==TUNE?"Stop listening":"Start microphone"):
                 (engine.mode==CLICK?"■   Stop":"▶   Start"));
@@ -196,8 +231,22 @@ public final class Desk extends Activity {
         if(engine.mode==CLICK)engine.stop();
         else if(engine.mode==IDLE){engine.start(CLICK,Collections.emptyList(),null);sync();}
     }
+    // A foreground process can die before onStop. Coalesce only continuous drags.
+    private final Runnable saveControls=()->{
+        prefs.edit().putInt("tempo",engine.bpm).putInt("beats",engine.beats).putInt("mask",engine.mask)
+            .putInt("voice",engine.voice).putInt("volume",engine.volume).putInt("division",engine.division)
+            .putInt("reference",reference).putInt("preset",preset).apply();
+    };
+    private void saveAfterDrag(){
+        ui.removeCallbacks(saveControls);
+        ui.postDelayed(saveControls,180);
+    }
+    private void refreshRhythm(){
+        saveControls.run();
+        show(0);
+    }
     void tempo(int bpm){
-        engine.bpm=min(260,max(30,bpm));sync();
+        engine.bpm=min(260,max(30,bpm));saveAfterDrag();sync();
     }
     void enterTempo(){enterTempo(engine.bpm,this::tempo);}
     void enterTempo(int current,IntConsumer apply){
@@ -207,7 +256,7 @@ public final class Desk extends Activity {
             .setNegativeButton("Cancel",null).show();
     }
     private Button accent(int index){
-        return accent(index,engine.mask,modern?PANEL:TILE,bit->{engine.mask^=bit;face.invalidate();});
+        return accent(index,engine.mask,modern?PANEL:TILE,bit->{engine.mask^=bit;saveControls.run();face.invalidate();});
     }
     Button accent(int index,int mask,int off,IntConsumer toggle){
         int bit=1<<index;
@@ -222,15 +271,28 @@ public final class Desk extends Activity {
         });
         return beat;
     }
+    private LinearLayout clickVolume(boolean compact){
+        LinearLayout volume=row();
+        TextView level=text(engine.volume+"%",compact?13:14,MUTED,true);
+        volume.addView(text(compact?"Vol":"Volume",compact?13:14,MUTED,false));
+        expand(volume,slider("Click volume",100,engine.volume,
+            v->{engine.volume=v;saveAfterDrag();level.setText(getString(R.string.percent,v));}));
+        volume.addView(level);
+        return volume;
+    }
     void metronome(){
         LinearLayout card=body;
         if(modern){
             LinearLayout top=row();
-            expand(top,eyebrow("Metronome"));
+            if(compactHeight())expand(top,clickVolume(true));
+            else expand(top,eyebrow("Metronome"));
             Button list=button("Song tempos   ›",BG,()->{library.browser=false;book.page=Notebook.FRETBOOK;show(3);});
+            if(compactHeight()){list.setTextSize(14);pad(list,6,2);}
             list.setTextColor(BRASS);top.addView(list);body.addView(top);
         }
-        face=new Face(this,false);card.addView(face,MATCH,dp(modern?242:206));
+        face=new Face(this,false);
+        if(modern)card.addView(face,new LinearLayout.LayoutParams(MATCH,dp(compactHeight()?96:232),1));
+        else card.addView(face,MATCH,dp(206));
         LinearLayout controls=row();
         expand(controls,button("− 1",TILE,()->tempo(engine.bpm-1)));
         expand(controls,button("Tap tempo",TILE,()->{
@@ -243,11 +305,10 @@ public final class Desk extends Activity {
         card.addView(controls);
         if(modern){
             transport=button("Start",BRASS,this::click);
-            add(body,transport,4);
             LinearLayout rhythm=row();
-            expand(rhythm,button(engine.beats+" beats   ▾",TILE,()->choose("Beats per bar",new String[]{"1","2","3","4","5","6","7","8","9","10","11","12"},i->{engine.beats=i+1;show(0);})));
-            expand(rhythm,button("Divide ×"+engine.division+"   ▾",TILE,()->choose("Clicks per beat",new String[]{"One","Two","Triplets","Four"},i->{engine.division=i+1;show(0);})));
-            add(body,rhythm,12);
+            expand(rhythm,button(engine.beats+" beats   ▾",PANEL,()->choose("Beats per bar",new String[]{"1","2","3","4","5","6","7","8","9","10","11","12"},i->{engine.beats=i+1;refreshRhythm();})));
+            expand(rhythm,button(Signal.VOICES[engine.voice]+"   ▾",PANEL,()->choose("Click sound",Signal.VOICES,i->{engine.voice=i;refreshRhythm();})),1.25f);
+            add(body,rhythm,compactHeight()?3:12);
             LinearLayout accents=row();
             boolean wide=engine.beats*52>getResources().getConfiguration().screenWidthDp-36;
             for(int i=0;i<engine.beats;i++){
@@ -255,15 +316,11 @@ public final class Desk extends Activity {
                 if(wide){accents.addView(beat,dp(48),dp(48));gap(accents,4);}else expand(accents,beat);
             }
             if(wide)horizontal(body,accents);else body.addView(accents);
-            LinearLayout sound=row();
-            expand(sound,eyebrow("Click sound"));
-            expand(sound,button(Signal.VOICES[engine.voice]+"   ▾",PANEL,()->choose("Click sound",Signal.VOICES,i->{engine.voice=i;show(0);})),1.45f);
-            add(body,sound,12);
-            LinearLayout volume=row();
-            TextView level=text(engine.volume+"%",14,MUTED,true);
-            volume.addView(text("Volume",14,MUTED,false));
-            expand(volume,slider("Click volume",100,engine.volume,v->{engine.volume=v;level.setText(getString(R.string.percent,v));}));
-            volume.addView(level);body.addView(volume);practice();
+            if(!compactHeight())add(body,clickVolume(false),6);
+            LinearLayout practice=row();
+            expand(practice,button("Divide ×"+engine.division+"   ▾",BG,()->choose("Clicks per beat",new String[]{"One","Two","Triplets","Four"},i->{engine.division=i+1;refreshRhythm();})));
+            expand(practice,practiceButton(),1.45f);
+            add(body,practice,2);
             return;
         }
         LinearLayout play=row();transport=button("Start",TEXT,this::click);
@@ -271,8 +328,8 @@ public final class Desk extends Activity {
         add(body,play,10);
         section("Rhythm");
         LinearLayout rhythm=row();
-        expand(rhythm,button(engine.beats+" beats  ▾",TILE,()->choose("Beats per bar",new String[]{"1","2","3","4","5","6","7","8","9","10","11","12"},i->{engine.beats=i+1;show(0);})));
-        expand(rhythm,button("Divide ×"+engine.division+"  ▾",TILE,()->choose("Clicks per beat",new String[]{"One","Two","Triplets","Four"},i->{engine.division=i+1;show(0);})));
+        expand(rhythm,button(engine.beats+" beats  ▾",TILE,()->choose("Beats per bar",new String[]{"1","2","3","4","5","6","7","8","9","10","11","12"},i->{engine.beats=i+1;refreshRhythm();})));
+        expand(rhythm,button("Divide ×"+engine.division+"  ▾",TILE,()->choose("Clicks per beat",new String[]{"One","Two","Triplets","Four"},i->{engine.division=i+1;refreshRhythm();})));
         body.addView(rhythm);
         LinearLayout accents=row();
         for(int i=0;i<engine.beats;i++){
@@ -281,14 +338,16 @@ public final class Desk extends Activity {
         horizontal(body,accents);
         add(body,text("Tap a beat to accent it.",13,MUTED,false),6);
         section("Click sound");
-        add(body,button(Signal.VOICES[engine.voice]+"  ▾",TILE,()->choose("Click sound",Signal.VOICES,i->{engine.voice=i;show(0);})),0);
-        body.addView(slider("Click volume",100,engine.volume,v->engine.volume=v));practice();
+        add(body,button(Signal.VOICES[engine.voice]+"  ▾",TILE,()->choose("Click sound",Signal.VOICES,i->{engine.voice=i;refreshRhythm();})),0);
+        body.addView(slider("Click volume",100,engine.volume,v->{engine.volume=v;saveAfterDrag();}));practice();
     }
-    void practice(){
+    void practice(){add(body,practiceButton(),8);}
+    Button practiceButton(){
         String[] values={"Continuous","1 bar on · 1 silent","2 bars on · 1 silent","3 bars on · 1 silent","4 bars on · 1 silent"};
-        add(body,button("Timing practice   ·   "+values[engine.gap]+"  ▾",TILE,()->choose("Keep playing through the silent bar",values,i->{
+        String caption=modern?(engine.gap==0?"Timing practice":values[engine.gap]):"Timing practice   ·   "+values[engine.gap];
+        return button(caption+"  ▾",modern?BG:TILE,()->choose("Keep playing through the silent bar",values,i->{
             engine.gap=i;prefs.edit().putInt("gap",i).apply();show(0);
-        })),8);
+        }));
     }
     int[] strings(){return NOTES[preset];}
     boolean flat(){return TUNINGS[preset].contains("♭");}
@@ -346,70 +405,165 @@ public final class Desk extends Activity {
             "https://tonejs.github.io/audio/salamander/\nhttps://creativecommons.org/licenses/by/3.0/",13,MUTED,false),10);
     }
     Button referenceButton(){
-        return button("A "+reference+"  ▾",TILE,()->{
-            String[] values=new String[41];for(int i=0;i<41;i++)values[i]=(420+i)+" Hz";
-            choose("Reference pitch",values,i->{reference=420+i;show(tab);});
-        });
+        return button("A "+reference+"  ▾",TILE,this::chooseReference);
+    }
+    private void chooseReference(){
+        String[] values=new String[41];for(int i=0;i<41;i++)values[i]=(420+i)+" Hz";
+        choose("Reference pitch",values,i->{reference=420+i;saveControls.run();show(tab);});
+    }
+    boolean compactHeight(){return modern&&getResources().getConfiguration().screenHeightDp<700;}
+    boolean narrowLabels(){
+        android.content.res.Configuration config=getResources().getConfiguration();
+        return config.screenWidthDp<286*config.fontScale;
+    }
+    int diagramHeader(){return dp(compactHeight()?72:106);}
+    private static final String[] DISPLAYS={"Meter","Strings","Strobe"};
+    private void selectDisplay(int index){
+        if(index==1&&strings().length==0){
+            choose("Choose a string tuning",TUNINGS,i->{
+                preset=i;lock=-1;prefs.edit().putInt("preset",i).apply();
+                selectDisplay(i==0?0:1);
+            });
+            return;
+        }
+        strobe=index==2;stringView=index==1;
+        prefs.edit().putBoolean("stringView",stringView).putBoolean("strobe",strobe).apply();
+        show(1);
     }
     void tuner(){
-        LinearLayout modes=row();
-        expand(modes,button("Meter",!stringView||strings().length==0?BRASS:TILE,()->setDisplay(false)));
-        expand(modes,button("Strings",stringView&&strings().length>0?BRASS:TILE,()->{
-            if(strings().length==0)choose("Choose a string tuning",TUNINGS,i->{preset=i;lock=-1;prefs.edit().putInt("preset",i).apply();setDisplay(i!=0);});
-            else setDisplay(true);
-        }));
-        if(modern){
-            LinearLayout bar=row();expand(bar,eyebrow("Tuner"),.9f);expand(bar,modes,2.1f);body.addView(bar);
-        }else body.addView(modes);
-        LinearLayout opts=row();
-        expand(opts,button(TUNINGS[preset]+"  ▾",TILE,()->choose("Instrument and tuning",TUNINGS,tuning::select)),2);
-        expand(opts,referenceButton());
-        add(body,opts,6);if(modern)body.addView(new Space(this),MATCH,dp(12));
-        face=new Face(this,true);
+        engine.setTarget(reference,lock,strings());
         boolean diagram=stringView&&strings().length>0;
+        LinearLayout opts=row();
+        String name=TUNINGS[preset];
+        if(compactHeight()&&narrowLabels())name=name.replace(" · ","\n");
+        Button instrument=button(name+"\u00a0▾",modern?BG:TILE,()->choose("Instrument and tuning",TUNINGS,tuning::select));
+        instrument.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        instrument.setMaxLines(2);instrument.setEllipsize(TextUtils.TruncateAt.END);
+        if(modern){instrument.setTextSize(compactHeight()?15:18);pad(instrument,2,0);}
+        expand(opts,instrument,2);
+        int selected=strobe?2:diagram?1:0;
+        if(modern){
+            if(compactHeight()){
+                Button display=button(DISPLAYS[selected]+" ▾",PANEL,
+                    ()->choose("Tuner display",DISPLAYS,this::selectDisplay));
+                display.setTextSize(14);display.setTextColor(BRASS);pad(display,9,2);
+                display.setMinimumWidth(dp(78));
+                opts.addView(display);
+            }
+            Button tools=button(compactHeight()?"•••":"Options  ▾",BG,this::tunerOptions);
+            tools.setContentDescription("Tuner options");
+            tools.setTextColor(BRASS);opts.addView(tools);
+        }else expand(opts,referenceButton());
+        body.addView(opts);
+        if(!compactHeight()){
+            LinearLayout modes=row();
+            modes.setBackground(shape(PANEL,13));
+            for(int i=0;i<DISPLAYS.length;i++){
+                int index=i;
+                mode(modes,DISPLAYS[i],i==selected,()->selectDisplay(index));
+            }
+            add(body,modes,4);
+        }
+        face=new Face(this,true);
         if(diagram){
-            FrameLayout panel=new FrameLayout(this);
-            panel.addView(face,MATCH,MATCH);
-            int header=dp(106);
-            int step=dp(max(48,286/strings().length));
-            for(int i=0;i<strings().length;i++){
-                int n=strings()[i];
+            LinearLayout panel=column();
+            // The background and touch rows must fill the same bounds as the drawing.
+            panel.addView(new Space(this),MATCH,diagramHeader());
+            for(int n:strings()){
                 Button hit=button("",Color.TRANSPARENT,()->{lock=lock==n?-1:n;show(1);});
                 hit.setContentDescription(Signal.name(n,flat())+(lock==n?", locked. Tap for automatic detection":", tap to lock"));
                 hit.setSelected(lock==n);
-                FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(MATCH,step);
-                lp.topMargin=header+step*i;
-                panel.addView(hit,lp);
+                panel.addView(hit,new LinearLayout.LayoutParams(MATCH,dp(48),1));
             }
-            body.addView(panel,MATCH,header+strings().length*step);
-        }else body.addView(face,MATCH,dp(modern?284:263));
-        if(!diagram&&strings().length>0){
-            if(!modern)section("Target string");
-            LinearLayout options=row();
-            Button auto=button("Auto",lock<0?BRASS:TILE,()->{lock=-1;show(1);});
-            pad(auto,5,7);options.addView(auto);
-            for(int n:strings()){
-                gap(options,2);options.addView(button(Signal.name(n,flat()),n==lock?BRASS:TILE,()->{lock=n;show(1);}));
-            }
-            horizontal(body,options);
+            FrameLayout diagramBox=new FrameLayout(this);
+            diagramBox.setBackground(shape(PANEL,18));
+            diagramBox.addView(panel,MATCH,MATCH);
+            diagramBox.addView(face,MATCH,MATCH);
+            // The face draws the strings. The rows underneath supply matching touch targets.
+            int minHeight=diagramHeader()+dp(48)*strings().length;
+            LinearLayout.LayoutParams box=new LinearLayout.LayoutParams(MATCH,minHeight,modern?1:0);
+            box.topMargin=dp(compactHeight()?3:8);body.addView(diagramBox,box);
+        }else{
+            face.setMinimumHeight(dp(modern?188:263));
+            LinearLayout.LayoutParams layout=new LinearLayout.LayoutParams(MATCH,modern?dp(188):dp(263),modern?1:0);
+            layout.topMargin=dp(8);
+            body.addView(face,layout);
+            if(strings().length>0)targets();
         }
+        if(modern){
+            if(!diagram){
+                face.setBackground(shape(PANEL,18));face.setClipToOutline(true);
+                if(getResources().getConfiguration().screenHeightDp<620&&!strobe)return;
+            }
+            if(diagram&&compactHeight())return;
+            String hint=strobe?"Left · tune up      Right · tune down":diagram?
+                (lock<0?"Tap a string to lock it":"Tap the same string for Auto"):
+                "A "+reference+" Hz    ·    ±"+tolerance+" cents";
+            TextView guidance=text(hint,13,MUTED,false);
+            guidance.setGravity(Gravity.CENTER);
+            add(body,guidance,8);
+            return;
+        }
+        add(body,listeningBar(),8);
+        LinearLayout tools=row();
+        expand(tools,button(preset>=DEFAULTS.length?"Edit tuning":"+ Tuning",TILE,tuning::edit));
+        expand(tools,button("♪  Reference",TILE,tuning::tone));
+        add(body,tools,6);
+        add(body,button("In tune   ±"+tolerance+" cents   ▾",TILE,this::chooseTolerance),4);
+        add(body,text(strobe?"Moving left? Tune up. Moving right? Tune down. Aim for a steady pattern.":diagram?(lock<0?"Auto · Tap a string to lock it.":"Locked · Tap the same string for Auto."):"Play one note at a time.",14,MUTED,false),12);
+    }
+    private void mode(LinearLayout modes,String label,boolean selected,Runnable action){
+        Button b=button(label,modern?(selected?TILE:PANEL):(selected?BRASS:TILE),action);
+        if(modern)b.setTextColor(selected?BRASS:MUTED);
+        b.setSelected(selected);expand(modes,b);
+    }
+    private void targets(){
+        LinearLayout row=row();
+        int count=strings().length+1;
+        int available=getResources().getConfiguration().screenWidthDp-(modern?24:36);
+        int cell=max(48,round(46*getResources().getConfiguration().fontScale));
+        // Wrap instead of hiding the highest string beyond the edge of the screen.
+        int perRow=max(1,available/cell);
+        int rows=(count+perRow-1)/perRow;
+        int cols=(count+rows-1)/rows;
+        for(int i=0;i<count;i++){
+            int n=i==0?-1:strings()[i-1];
+            if(i%cols==0){row=row();add(body,row,i==0?8:0);}
+            Button b=button(i==0?"Auto":Signal.name(n,flat()),n==lock?BRASS:modern?BG:TILE,
+                    ()->{lock=n==lock?-1:n;show(1);});
+            b.setSelected(n==lock);pad(b,0,0);
+            row.addView(b,new LinearLayout.LayoutParams(0,WRAP,1));
+        }
+    }
+    private LinearLayout listeningBar(){
         transport=button("Start microphone",TEXT,()->{
             if(engine.mode==TUNE)engine.stop();
             else if(engine.mode==IDLE)microphone(()->{if(tab==1){engine.start(TUNE,Collections.emptyList(),null);sync();}});
         });
         LinearLayout listen=row();
+        if(modern)pad(listen,compactHeight()?9:16,compactHeight()?2:6);
         expand(listen,inputPicker());
         expand(listen,transport,1.3f);
-        add(body,listen,modern?8:diagram?8:16);
-        LinearLayout tools=row();
-        expand(tools,button(preset>=DEFAULTS.length?"Edit tuning":"+ Tuning",TILE,tuning::edit));
-        expand(tools,button("♪  Reference",TILE,tuning::tone));
-        add(body,tools,6);
-        if(modern){face.setBackground(shape(PANEL,18));face.setClipToOutline(true);}
-        add(body,text(diagram?(lock<0?"Auto · Tap a string to lock it.":"Locked · Tap the same string for Auto."):"Play one note at a time. The center mark is in tune within ±3 cents.",14,MUTED,false),12);
+        return listen;
+    }
+    private void tunerOptions(){
+        choose("Tuner options",new String[]{"Reference pitch   ·   A "+reference+" Hz","In tune   ·   ±"+tolerance+" cents",
+                "Play reference tone",preset>=DEFAULTS.length?"Edit tuning":"New tuning"},i->{
+            if(i==0)chooseReference();
+            if(i==1)chooseTolerance();
+            if(i==2)tuning.tone();
+            if(i==3)tuning.edit();
+        });
+    }
+    private void chooseTolerance(){
+        int[] values={1,2,3,5,10};
+        choose("In-tune range",new String[]{"±1 cent","±2 cents","±3 cents","±5 cents","±10 cents"},i->{
+            tolerance=values[i];prefs.edit().putInt("tolerance",tolerance).apply();show(1);
+        });
     }
     private void updateInput(){
         String route=engine.route;
+        displayedRoute=route;
         String label=route!=null?"Using "+route:"Mic · "+(engine.phone?"Phone":engine.external==null?"Auto":Engine.deviceName(engine.external))+" ▾";
         if(!label.contentEquals(inputButton.getText()))inputButton.setText(label);
     }
@@ -442,11 +596,6 @@ public final class Desk extends Activity {
             });
         });
         updateInput();return inputButton;
-    }
-    void setDisplay(boolean strings){
-        stringView=strings;
-        prefs.edit().putBoolean("stringView",strings).apply();
-        show(1);
     }
     void recordingPermission(Runnable action){
         microphone(()->{
@@ -495,9 +644,8 @@ public final class Desk extends Activity {
         if(pitchPage!=null){pitchPage.close();pitchPage=null;}
         book.flush();studio.flush();
         front=false;ui.removeCallbacks(refresh);unregisterReceiver(unplugged);if(engine.mode!=PLAY&&engine.mode!=RECORD)engine.stop();
-        prefs.edit().putInt("tempo",engine.bpm).putInt("beats",engine.beats).putInt("mask",engine.mask)
-            .putInt("voice",engine.voice).putInt("volume",engine.volume).putInt("division",engine.division)
-            .putInt("reference",reference).putInt("preset",preset).apply();
+        ui.removeCallbacks(saveControls);
+        saveControls.run();
         super.onStop();
     }
     protected void onDestroy(){navigation.close();if(app.desk==this)app.desk=null;library.destroy();super.onDestroy();}
@@ -517,7 +665,7 @@ public final class Desk extends Activity {
     }
     void expand(LinearLayout row,View child){expand(row,child,1);}
     void expand(LinearLayout row,View child,float weight){
-        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,WRAP,weight);p.setMargins(dp(2),0,dp(2),0);row.addView(child,p);
+        LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,child instanceof SeekBar?dp(48):WRAP,weight);p.setMargins(dp(2),0,dp(2),0);row.addView(child,p);
     }
     void gap(LinearLayout row,int width){row.addView(new Space(this),dp(width),1);}
     void horizontal(LinearLayout parent,View child){
@@ -539,7 +687,7 @@ public final class Desk extends Activity {
         styleButton(b,color);
         b.setTypeface(Typeface.create(modern||color==TEXT?"sans-serif-medium":"sans-serif",Typeface.NORMAL));b.setStateListAnimator(null);b.setOnClickListener(v->action.run());return b;
     }
-    private void styleButton(Button b,int color){
+    void styleButton(Button b,int color){
         int fill=modern&&color==TEXT?BRASS:color;
         Drawable bg=shape(fill,modern?12:7);
         if(modern&&color!=Color.TRANSPARENT)bg=new InsetDrawable(bg,0,dp(3),0,dp(3));

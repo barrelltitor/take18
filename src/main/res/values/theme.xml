@@ -22,5 +22,8 @@
  <string name="show_charts">Fretbook</string>
  <string name="nav_labels">Show shortcut labels</string>
  <string name="repeat_mix">Repeat</string>
+ <string name="mic_collapsed">Mic &amp; click\u00a0▸</string>
+ <string name="mic_expanded">Mic &amp; click\u00a0▾</string>
  <string name="include_notes">Include attached notes (%1$d)</string>
+ <string name="playback_time">%1$s / %2$s</string>
 </resources>

@@ -21,6 +21,44 @@ final class Studio {
     private final Map<String,float[]> previews=new HashMap<>();
     private final Set<String> loading=new HashSet<>();
     private Button record,play;
+    private LinearLayout scrub;
+    private SeekBar seek;
+    private TextView clock;
+    private boolean draggingHead;
+    private long clockSecond=-1,clockLength=-1;
+    private static String time(long frame){
+        long seconds=frame/Signal.RATE;
+        return String.format(Locale.US,"%d:%02d",seconds/60,seconds%60);
+    }
+    private void seekTo(long frame){
+        if(d.app.player!=null)d.app.player.seekTo(frame);
+        else d.engine.seek(frame);
+        refresh();
+    }
+    private void seekControls(LinearLayout panel){
+        scrub=d.row();draggingHead=false;clockSecond=-1;
+        Button start=d.button("|◀",d.TILE,()->seekTo(0));
+        start.setContentDescription("Back to start");d.pad(start,0,0);
+        scrub.addView(start,d.dp(48),d.dp(48));
+        seek=d.slider("Playback position",10000,0,v->{});
+        clock=d.text("",12,d.MUTED,false);
+        seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+            public void onStartTrackingTouch(SeekBar s){draggingHead=true;}
+            public void onProgressChanged(SeekBar s,int progress,boolean user){
+                if(!user)return;
+                long end=d.engine.duration;
+                long frame=end*progress/10000;
+                clock.setText(d.getString(R.string.playback_time,time(frame),time(end)));
+                if(!draggingHead)seekTo(frame);
+            }
+            public void onStopTrackingTouch(SeekBar s){
+                draggingHead=false;clockSecond=-1;
+                seekTo(d.engine.duration*s.getProgress()/10000);
+            }
+        });
+        d.expand(scrub,seek);scrub.addView(clock);panel.addView(scrub);
+        scrub.setVisibility(d.engine.mode==PLAY?View.VISIBLE:View.GONE);
+    }
     private TextView counter,lastCounter;
     private long lastTick;
     private ProgressBar meter;
@@ -33,7 +71,11 @@ final class Studio {
     boolean expanded(){return expanded;}
     private final List<Wave> waves=new ArrayList<>();
     boolean visible(){return d.tab==2||inline!=null;}
-    void detach(){flush();waves.clear();inline=null;expanded=false;record=null;play=null;counter=null;lastCounter=null;meter=null;click=null;}
+    void detach(){
+        flush();waves.clear();inline=null;expanded=false;
+        record=play=undo=redo=null;counter=lastCounter=clock=null;
+        meter=null;scrub=null;seek=null;click=null;
+    }
     void attach(LinearLayout host,int id){
         inline=host;
         if(d.app.playingInSong&&d.app.project==id)expanded=d.app.songMixerExpanded;
@@ -77,7 +119,7 @@ final class Studio {
         d.book.refreshButtons();refresh();updateTransport();
     }
     Studio(Desk owner){
-        d=owner;transfer=new MixTransfer(d);folder=new File(d.getFilesDir(),"takes"+d.app.library());
+        d=owner;transfer=new MixTransfer(d);folder=d.app.takesFolder();
         if(!folder.isDirectory())folder.mkdirs();
         if(d.engine.mode==PLAY&&d.app.project>0){
             project=d.app.project;tracks.addAll(d.app.layers);
@@ -123,8 +165,13 @@ final class Studio {
     private History history(){return edits.computeIfAbsent(project,id->new History());}
     private void updateHistory(){
         if(undo==null)return;
-        undo.setAlpha(history().available(false)?1:.36f);
-        redo.setAlpha(history().available(true)?1:.36f);
+        boolean back=history().available(false),forward=history().available(true);
+        undo.setAlpha(back?1:.36f);
+        redo.setAlpha(forward?1:.36f);
+        if(d.modern){
+            undo.setVisibility((back||forward)&&d.engine.mode==IDLE?View.VISIBLE:View.GONE);
+            redo.setVisibility(undo.getVisibility());
+        }
     }
     private void step(boolean forward){
         if(!idle())return;
@@ -169,7 +216,9 @@ final class Studio {
     }
     void updateTransport(){
         if(record==null)return;
+        updateHistory();
         boolean active=d.engine.mode==PLAY||d.engine.mode==RECORD;
+        scrub.setVisibility(d.engine.mode==PLAY?View.VISIBLE:View.GONE);
         meter.setVisibility(d.engine.mode==RECORD?View.VISIBLE:View.GONE);
         record.setText(active?"■  Stop":d.engine.mode==CLICK?"Stop click":tracks.isEmpty()?"●  Record":"●  Overdub");
         play.setText(d.engine.mode==PLAY?(d.engine.paused?"Resume":"Pause"):"Play");
@@ -178,11 +227,22 @@ final class Studio {
     void refresh(){
         if(counter==null)return;
         long ms=d.engine.position/48;
+        if(d.engine.mode==PLAY&&!draggingHead&&seek!=null){
+            long end=max(1,d.engine.duration),head=d.engine.position;
+            seek.setProgress((int)min(10000,head*10000/end));
+            if(clockSecond!=ms/1000||clockLength!=end){
+                clockSecond=ms/1000;clockLength=end;
+                clock.setText(d.getString(R.string.playback_time,time(head),time(end)));
+            }
+        }
         boolean active=d.engine.mode==PLAY||d.engine.mode==RECORD;
+        if(inline==null&&d.modern){
+            counter.setVisibility(d.engine.mode==RECORD?View.VISIBLE:View.GONE);
+        }
         long tick=active?ms/100:-1;
         if(counter!=lastCounter||lastTick!=tick){
             lastCounter=counter;lastTick=tick;
-            counter.setText(active?String.format(Locale.US,"%02d:%02d.%d",ms/60000,ms/1000%60,ms/100%10):(inline==null?"Mix "+project+"   ·   ":"")+tracks.size()+(tracks.size()==1?" layer":" layers"));
+            counter.setText(active?String.format(Locale.US,"%02d:%02d.%d",ms/60000,ms/1000%60,ms/100%10):(inline==null&&!d.modern?"Mix "+project+"   ·   ":"")+tracks.size()+(tracks.size()==1?" layer":" layers"));
         }
         if(d.engine.mode==RECORD)meter.setProgress(round(d.engine.level*100));
         if(d.modern&&!d.engine.paused)for(Wave wave:waves)if(wave.isShown()&&wave.getLocalVisibleRect(visibleBounds))wave.invalidate();
@@ -199,7 +259,7 @@ final class Studio {
         if(d.engine.mode==IDLE&&last!=project){project=last;load();}
         bindClick();
         LinearLayout top=d.row();
-        d.expand(top,d.button("Mix "+project+"  ▾",d.TILE,()->{
+        Button mix=d.button("Mix "+project+"  ▾",d.modern?d.BG:d.TILE,()->{
             if(!idle())return;
             int n=d.prefs.getInt("mixCount",1);
             String[] options=new String[n+2];
@@ -213,31 +273,56 @@ final class Studio {
                 change.apply();
                 load();d.show(2);
             });
-        }));
+        });
+        d.expand(top,d.modern?compact(mix):mix,1.2f);
         takeActions(top);
         d.body.addView(top);
-        LinearLayout panel=d.card();d.pad(panel,10,6);
-        counter=d.text("",d.modern?16:23,d.TEXT,true);
-        if(!d.modern)panel.addView(counter);
-        transport(panel);
-        inputs(panel);
+        boolean foldInputs=d.modern&&!tracks.isEmpty()&&d.engine.monitor==null;
+        LinearLayout panel=foldInputs?d.column():d.card();
+        d.pad(panel,10,6);
+        counter=d.text("",d.modern?14:23,d.TEXT,true);
+        if(d.modern){
+            d.mixDock.removeAllViews();
+            counter.setGravity(Gravity.CENTER);
+            d.mixDock.addView(counter);
+            transport(d.mixDock);
+        }else{
+            panel.addView(counter);
+            transport(panel);
+        }
         LinearLayout writing=d.row();
+        inputs(panel);
         Button link=d.button(d.book.mixTitle(project)+"  ▾",d.modern?d.BG:d.TILE,()->{
             if(idle())d.book.assignMix(project);
         });
         if(d.modern){
             link.setTextColor(d.BRASS);link.setSingleLine();link.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            counter.setTextColor(d.MUTED);counter.setTextSize(13);counter.setGravity(Gravity.CENTER_VERTICAL);
-            if(roomForStrip())d.expand(writing,counter,1.3f);
-            else panel.addView(counter);
+            if(foldInputs){
+                panel.setBackground(d.shape(d.PANEL,13));
+                panel.setVisibility(View.GONE);
+                Button setup=compact(d.button(d.getString(R.string.mic_collapsed),d.BG,()->{}));
+                if(d.narrowLabels()){
+                    d.pad(setup,2,2);
+                    d.pad(link,2,2);link.setTextSize(13);
+                }
+                setup.setTextColor(d.MUTED);
+                setup.setOnClickListener(v->{
+                    boolean open=panel.getVisibility()==View.GONE;
+                    panel.setVisibility(open?View.VISIBLE:View.GONE);
+                    setup.setText(open?R.string.mic_expanded:R.string.mic_collapsed);
+                });
+                setup.setContentDescription("Recording settings, microphone and headphone click");
+                d.expand(writing,setup,1.15f);
+            }
             d.expand(writing,link);
             Button notes=d.book.notesButton("mix:"+project,project);
-            d.pad(notes,9,2);notes.setTextSize(13);writing.addView(notes);
+            d.pad(notes,d.narrowLabels()?5:9,2);notes.setTextSize(13);writing.addView(notes);
         }else{
             d.expand(writing,link);d.expand(writing,d.book.notesButton("mix:"+project,project));
         }
-        d.add(panel,writing,6);
-        if(!d.modern||tracks.isEmpty())d.add(d.body,d.text(tracks.isEmpty()?"Wear headphones. Record a part, then overdub while it plays. Each mix keeps its own timing and levels.":
+        d.add(d.modern?d.body:panel,writing,d.modern?4:6);
+        if(foldInputs)d.add(d.body,panel,4);
+        if(!d.modern||tracks.isEmpty())d.add(d.body,d.text(tracks.isEmpty()?"Record a part, then use headphones to overdub while it plays.":
             "Tap Sync to adjust timing while playing. Drag left for earlier or right for later.",14,d.MUTED,false),14);
         for(int i=0;i<tracks.size();i++)layer(d.body,i,tracks.get(i));
         d.book.refreshButtons();refresh();updateTransport();
@@ -251,7 +336,7 @@ final class Studio {
         }
         updateHistory();
         d.expand(top,compact(d.button("+ Take",d.TILE,this::pick)));
-        d.expand(top,compact(d.button("Share",d.TILE,transfer::menu)));
+        d.expand(top,compact(d.button("Share",d.modern?d.BG:d.TILE,transfer::menu)));
     }
     void saveWave(){
         if(!idle())return;
@@ -263,6 +348,9 @@ final class Studio {
     private void transport(LinearLayout panel){
         meter=new ProgressBar(d,null,android.R.attr.progressBarStyleHorizontal);
         meter.setContentDescription("Microphone level");panel.addView(meter,MATCH,d.dp(10));
+        // Put the seek row above the buttons in the dock. Play, Pause and
+        // Resume then stay under the same finger when the position appears.
+        if(panel==d.mixDock)seekControls(panel);
         LinearLayout transport=d.row();
         play=compact(d.button("Play",d.TILE,()->{
             if(d.engine.mode==PLAY){
@@ -281,6 +369,7 @@ final class Studio {
         });
         record=d.button("",d.modern?d.TILE:d.TEXT,()->{if(d.engine.mode!=IDLE)stop();else start(true);});
         d.expand(transport,compact(record),1.25f);transport.addView(repeat);d.add(panel,transport,4);
+        if(panel!=d.mixDock)seekControls(panel);
     }
     private void inputs(LinearLayout panel){
         LinearLayout row=d.row();
@@ -311,13 +400,13 @@ final class Studio {
     private String panLabel(int pan){
         return pan==0?"Center":(pan<0?"L ":"R ")+abs(pan)+"%";
     }
-    private boolean canRemove(Timeline.Take t){
+    private boolean canEditLayer(Timeline.Take t){
         if(!tracks.contains(t))return false;
         if(!exporting&&(d.engine.mode==IDLE||d.engine.mode==PLAY&&d.app.project==project&&d.app.layers.contains(t)))return true;
         d.toast("Finish recording, preview or export first.");return false;
     }
     private void removeLayer(Timeline.Take t){
-        if(!canRemove(t))return;
+        if(!canEditLayer(t))return;
         if(d.engine.mode==PLAY){
             // The render thread owns its open sources and consumes the flag next block.
             t.removed=true;
@@ -359,18 +448,36 @@ final class Studio {
         LinearLayout panel=d.card(host),title=d.row();d.pad(panel,9,3);
         d.expand(title,d.text("Layer "+(i+1)+"  ·  "+String.format(Locale.US,"%.1f s",t.frames()/48000.0),15,d.TEXT,true));
         Button notes=compact(d.book.notesButton(t.file.getName(),project));
-        title.addView(notes);d.gap(title,4);
-        title.addView(compact(d.button(t.muted?"Unmute":"Mute",t.muted?d.BRASS:d.TILE,()->{if(idle()){t.muted=!t.muted;save();redraw();}})));
+        if(!d.modern){title.addView(notes);d.gap(title,4);}
+        Button mute=compact(d.button(t.muted?"Unmute":"Mute",t.muted?d.BRASS:d.TILE,()->{}));
+        title.addView(mute);
         d.gap(title,6);
-        Button remove=d.button("−",d.TILE,()->{if(canRemove(t))new AlertDialog.Builder(d).setTitle("Remove layer "+(i+1)+" from mix?")
+        Button remove=d.button("−",d.TILE,()->{if(canEditLayer(t))new AlertDialog.Builder(d).setTitle("Remove layer "+(i+1)+" from mix?")
             .setMessage("The original stays under + Take.").setPositiveButton("Remove",(a,b)->removeLayer(t))
             .setNegativeButton("Cancel",null).show();});
-        title.addView(compact(remove));
         remove.setContentDescription("Remove layer "+(i+1));
+        if(d.modern){
+            Button more=d.button("•••",d.PANEL,()->d.choose("Layer "+(i+1),
+                new String[]{notes.getText().toString(),"Remove from mix"},which->{
+                    if(which==0)notes.performClick();else remove.performClick();
+                }));
+            more.setContentDescription("Layer "+(i+1)+" notes and removal");
+            title.addView(more,d.dp(48),d.dp(48));
+        }else title.addView(compact(remove));
         panel.addView(title);
         TextView amount=d.text("",14,d.TEXT,true);
         Wave wave=new Wave(t,amount);
         waves.add(wave);
+        mute.setOnClickListener(v->{
+            if(!canEditLayer(t))return;
+            flush();
+            t.muted=!t.muted;
+            save();
+            mute.setText(t.muted?"Unmute":"Mute");
+            d.styleButton(mute,t.muted?d.BRASS:d.TILE);
+            compact(mute);
+            wave.invalidate();
+        });
         if(d.modern){amount.setTextColor(d.BRASS);amount.setTypeface(Typeface.MONOSPACE);amount.setTextSize(12);}
         LinearLayout timing=d.row(),nudges=d.row(),options=d.row();
         Button sync=compact(d.button("Sync",d.TILE,()->{}));
@@ -386,7 +493,7 @@ final class Studio {
         timing.addView(sync);
         timing.addView(wave,new LinearLayout.LayoutParams(0,d.dp(48),1));
         amount.setGravity(Gravity.CENTER);amount.setMinimumHeight(d.dp(48));
-        amount.setOnClickListener(v->{if(wave.editing)wave.shift(0);else sync.performClick();});
+        amount.setOnClickListener(v->{if(wave.editing)enterOffset(wave);else sync.performClick();});
         timing.addView(amount,d.dp(78),WRAP);
         panel.addView(timing);nudges.setVisibility(View.GONE);
         for(int delta:new int[]{-10,-1,0,1,10}){

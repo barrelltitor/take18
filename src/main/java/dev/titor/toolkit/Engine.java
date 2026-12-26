@@ -47,7 +47,13 @@ final class Engine {
     }
     volatile int gap;
     volatile boolean silentBar;
-    volatile double pitch;
+    volatile double pitch,phase;
+    private volatile PitchTracker.Target target=new PitchTracker.Target(440,-1,new int[0]);
+    synchronized void setTarget(int reference,int lock,int[] strings){
+        if(target.lock==lock&&target.reference==reference&&target.strings==strings)return;
+        target=new PitchTracker.Target(reference,lock,strings);
+        pitch=phase=0;
+    }
     void tone(double hz){
         if(mode!=Mode.IDLE)return;
         mode=Mode.TONE;stopped=false;
@@ -69,7 +75,18 @@ final class Engine {
             finally{if(track!=null)track.release();events.finished(null,null);}
         });
     }
-    volatile long position;
+    volatile long position,duration;
+    volatile int loops;
+    private volatile long pendingSeek=-1;
+    synchronized void seek(long frame){
+        if(mode!=Mode.PLAY||stopped||duration<=0)return;
+        pendingSeek=Math.max(0,Math.min(frame,duration-1));
+        position=pendingSeek;
+        notifyAll();
+    }
+    private synchronized long consumeSeek(){
+        long f=pendingSeek;pendingSeek=-1;return f;
+    }
     volatile float level;
     private final ExecutorService queue=Executors.newSingleThreadExecutor();
     private final Events events;
@@ -87,6 +104,8 @@ final class Engine {
     }
     private void start(Mode next,List<Timeline.Take> tracks,File file,boolean preview){
         if(mode!=Mode.IDLE)return;
+        pendingSeek=-1;duration=0;loops=0;
+        if(next==Mode.PLAY)for(Timeline.Take t:tracks)if(!t.muted)duration=Math.max(duration,t.start()+t.frames());
         mode=next;stopped=false;position=0;beat=-1;pitch=0;
         List<Timeline.Take> snapshot=new ArrayList<>(tracks);
         queue.execute(()->{
@@ -212,7 +231,7 @@ final class Engine {
         Signal.Clock pulse=preview?null:new Signal.Clock();
         short[] mixed=new short[BLOCK*2];
         AudioTrack speaker=null;
-        try(Timeline mix=new Timeline(next==Mode.CLICK?Collections.emptyList():tracks)){
+        try(Timeline mix=new Timeline(next==Mode.CLICK?Collections.emptyList():tracks,next==Mode.PLAY&&!preview)){
             if(next==Mode.PLAY&&mix.end==0)throw new IOException("Unmute a track first.");
             speaker=output();
             try(Capture capture=record?new Capture(speaker,take,next==Mode.CALIBRATE||mix.end>0||monitor!=null):null){
@@ -230,19 +249,26 @@ final class Engine {
         while(!stopped){
             int frames=BLOCK;
             if(next==Mode.PLAY){
-                if(paused){
+                if(paused||pendingSeek>=0){
                     speaker.pause();
                     synchronized(this){
-                        while(paused&&!stopped)try{wait();}
+                        while(paused&&!stopped&&pendingSeek<0)try{wait();}
                         catch(InterruptedException ex){Thread.currentThread().interrupt();return;}
                     }
                     if(stopped)break;
+                    long requested=consumeSeek();
+                    if(requested>=0){
+                        speaker.flush();
+                        frame=requested;position=frame;priorClick=null;
+                        if(pulse!=null)pulse.reset();
+                    }
+                    if(paused)continue;
                     speaker.play();
                 }
-                frames=mix.playbackFrames(frame,mixed);
+                frames=mix.playbackFrames(frame,mixed);duration=mix.end;
                 if(frames==0){
                     if(!repeat||mix.end<=0)break;
-                    frame=0;position=0;priorClick=null;if(pulse!=null)pulse.reset();continue;
+                    frame=0;position=0;loops++;priorClick=null;if(pulse!=null)pulse.reset();continue;
                 }
             }else if(record)mix.read(frame,mixed);
             Signal.Monitor clickTrack=preview||next==Mode.CLICK?null:monitor;
@@ -275,29 +301,28 @@ final class Engine {
                 sent+=count;
             }
             frame+=frames;
-            if(!record)position=frame;
+            if(!record&&pendingSeek<0)position=frame;
         }
         if(!stopped)speaker.stop();
     }
     private void tune()throws IOException{
         AudioRecord mic=input();
-        short[] chunk=new short[1920];
-        float[] window=new float[2048];
-        double[] diff=new double[420];
-        Signal.PitchFilter filter=new Signal.PitchFilter();int checks=0;
+        short[] chunk=new short[480];
+        PitchTracker tracker=new PitchTracker();
+        int checks=0;
         try{
             while(!stopped){
                 int n=mic.read(chunk,0,chunk.length,AudioRecord.READ_BLOCKING);
-                if(checks++%5==0)checkRoute(mic);
+                if(checks++%20==0)checkRoute(mic);
                 if(n<=0)throw new IOException("No microphone signal");
-                int step=n/4;
-                System.arraycopy(window,step,window,0,window.length-step);
-                for(int i=0;i<step;i++){
-                    int p=4*i;
-                    window[window.length-step+i]=(chunk[p]+chunk[p+1]+chunk[p+2]+chunk[p+3])/131072f;
+                PitchTracker.Target selected=target;
+                double hz=tracker.push(chunk,n,selected);
+                synchronized(this){
+                    if(selected==target&&!stopped){
+                        phase=tracker.phase;
+                        pitch=hz;
+                    }
                 }
-                double hz=Signal.frequency(window,diff);
-                pitch=filter.update(hz);
             }
         }finally{mic.release();}
     }

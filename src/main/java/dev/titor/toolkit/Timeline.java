@@ -10,8 +10,8 @@ final class Timeline implements Closeable {
         final File file;
         volatile int offset;
         volatile int gain=90,pan; // -100 left, 0 center, +100 right
-        boolean muted,overdub;
-        volatile boolean removed;
+        volatile boolean muted,removed;
+        boolean overdub;
         String timingPair="";
         int measured=OverdubTiming.UNKNOWN;
         String timingKey(){return "overdub."+timingPair;}
@@ -24,12 +24,15 @@ final class Timeline implements Closeable {
         final long length;
         long start;
         final Take take;
+        final int gain,pan;
+        int left=-1,right=-1;
         // The render thread owns this small read-ahead window and the file cursor.
         final byte[] pcm=new byte[16*BLOCK*2];
         long first,after;
         Source(Take take,long frames)throws IOException{
             audio=new RandomAccessFile(take.file,"r");
             start=take.start();length=frames;this.take=take;
+            gain=take.gain;pan=take.pan;
         }
         int locate(long frame,int count)throws IOException{
             if(frame<first||frame+count>after){
@@ -45,12 +48,15 @@ final class Timeline implements Closeable {
     private final int[] sum=new int[BLOCK],right=new int[BLOCK];
     private long fadeEnd;
     long end;
-    Timeline(List<Take> takes)throws IOException{
+    Timeline(List<Take> takes)throws IOException{this(takes,false);}
+    // Keep silent sources available for live unmute, never for a recording or export.
+    Timeline(List<Take> takes,boolean playback)throws IOException{
         try{
-            for(Take t:takes)if(!t.muted){
+            for(Take t:takes)if(playback||!t.muted){
                 long frames=t.frames();
                 if(frames==0)continue;
-                Source s=new Source(t,frames);parts.add(s);end=max(end,s.start+s.length);
+                Source s=new Source(t,frames);parts.add(s);
+                if(!t.muted)end=max(end,s.start+s.length);
             }
         }catch(IOException ex){close();throw ex;}
     }
@@ -73,45 +79,59 @@ final class Timeline implements Closeable {
         boolean stereo=out.length==BLOCK*2;
         Arrays.fill(sum,0);
         if(stereo)Arrays.fill(right,0);
-        long latest=0;
+        long latest=0,all=0;
         fadeEnd=0;
         for(int p=0;p<parts.size();p++){
             Source s=parts.get(p);
             long start=live?s.take.start():s.start;
-            int gain=s.take.gain,pan=stereo?s.take.pan:0;
-            int leftGain=gain*(100-max(0,pan)),rightGain=stereo?gain*(100+min(0,pan)):0;
-            if(live&&s.take.removed){
-                if(gain!=0)add(s,frame,s.start,leftGain,rightGain,-1);
-                parts.remove(p--);
-                s.audio.close();
-                continue;
+            boolean muted=live&&s.take.muted;
+            int gain=live?s.take.gain:s.gain;
+            int pan=stereo?(live?s.take.pan:s.pan):0;
+            int left=muted?0:gain*(100-max(0,pan));
+            int rightGain=muted||!stereo?0:gain*(100+min(0,pan));
+            int oldLeft=s.left<0?left:s.left,oldRight=s.right<0?rightGain:s.right;
+            boolean removed=live&&s.take.removed;
+            if(removed||start!=s.start){
+                add(s,frame,s.start,oldLeft,oldRight,0,0,FADE);
+                if(removed){
+                    parts.remove(p--);
+                    s.audio.close();
+                    continue;
+                }
+                oldLeft=oldRight=0;
             }
-            boolean moved=start!=s.start;
-            if(gain!=0){
-                if(moved)add(s,frame,s.start,leftGain,rightGain,-1);
-                add(s,frame,start,leftGain,rightGain,moved?1:0);
-            }
-            s.start=start;
-            latest=max(latest,start+s.length);
+            int ramp=(oldLeft==0&&oldRight==0||left==0&&rightGain==0)?FADE:Signal.RATE/1000;
+            add(s,frame,start,oldLeft,oldRight,left,rightGain,ramp);
+            s.start=start;s.left=left;s.right=rightGain;
+            if(!muted)latest=max(latest,start+s.length);
+            all=max(all,start+s.length);
         }
-        if(live)end=latest;
+        // Keep the playhead moving while auditioning a temporarily all-muted mix.
+        if(live)end=latest==0?all:latest;
         if(stereo){
             for(int i=0;i<BLOCK;i++){out[2*i]=limit(sum[i]);out[2*i+1]=limit(right[i]);}
         }else for(int i=0;i<BLOCK;i++)out[i]=limit(sum[i]);
     }
     // Fade relative to the output block so a move into or out of silence also ramps.
-    private void add(Source s,long frame,long start,int leftGain,int rightGain,int fade)throws IOException{
-        long from=max(frame,start),to=min(start+s.length,frame+(fade<0?FADE:BLOCK));
+    private void add(Source s,long frame,long start,int fromLeft,int fromRight,int toLeft,int toRight,int ramp)throws IOException{
+        boolean silent=toLeft==0&&toRight==0;
+        if(silent&&fromLeft==0&&fromRight==0)return;
+        long from=max(frame,start),to=min(start+s.length,frame+(silent?ramp:BLOCK));
         if(from>=to)return;
-        if(fade<0)fadeEnd=max(fadeEnd,to);
+        if(silent)fadeEnd=max(fadeEnd,to);
         int count=(int)(to-from);
         byte[] bytes=s.pcm;
         int offset=s.locate(from-start,count);
+        if(fromLeft==toLeft&&fromRight==toRight)ramp=0;
         for(int i=offset,j=(int)(from-frame);i<offset+count*2;i+=2,j++){
             int value=(bytes[i]&255)|(bytes[i+1]<<8);
-            if(fade!=0&&j<FADE)value=value*(fade<0?FADE-j:j)/FADE;
-            sum[j]+=value*leftGain/10000;
-            if(rightGain!=0)right[j]+=value*rightGain/10000;
+            int l=toLeft,r=toRight;
+            if(j<ramp){
+                l=fromLeft+(toLeft-fromLeft)*j/ramp;
+                r=fromRight+(toRight-fromRight)*j/ramp;
+            }
+            sum[j]+=value*l/10000;
+            if(r!=0)right[j]+=value*r/10000;
         }
     }
     static short limit(int n){
@@ -123,7 +143,7 @@ final class Timeline implements Closeable {
         out.write(buffer,0,n*2);
     }
     void export(OutputStream dest)throws IOException{
-        int channels=parts.stream().anyMatch(s->s.take.pan!=0)?2:1;
+        int channels=parts.stream().anyMatch(s->s.pan!=0)?2:1;
         int stride=channels*2;
         if(end<=0||end>4294967259L/stride)throw new IOException("Choose a shorter audible mix for WAV export");
         DataOutputStream d=new DataOutputStream(dest);
