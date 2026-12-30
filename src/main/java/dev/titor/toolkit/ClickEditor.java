@@ -24,6 +24,7 @@ final class ClickEditor {
     private int bpm,voice,volume,beats,division,mask,anchorMs;
     private CheckBox toggle,switchInPanel;
     private Button summary,tempo,sound,meter,divide,detect;
+    private Button indicator;
     private TextView level,origin;
 
     ClickEditor(Desk desk,int project,List<Timeline.Take> tracks){
@@ -81,7 +82,12 @@ final class ClickEditor {
         d.expand(row,summary);
         refresh();
     }
+    void indicator(Button button){indicator=button;refresh();}
     private void refresh(){
+        if(indicator!=null){
+            indicator.setTextColor(enabled?d.BRASS:d.MUTED);
+            indicator.setContentDescription(enabled?"Mic and click, "+bpm+" BPM":"Mic and click, off");
+        }
         if(summary!=null){
             toggle.setChecked(enabled);
             summary.setText(d.getString(R.string.mix_tempo,bpm));
@@ -93,9 +99,9 @@ final class ClickEditor {
         tempo.setText(d.getString(R.string.mix_tempo,bpm));
         sound.setText(d.getString(R.string.mix_voice,Signal.VOICES[voice]));
         meter.setText(String.format(Locale.ROOT,"%d beats ▾",beats));
-        divide.setText(String.format(Locale.ROOT,"×%d ▾",division));
+        divide.setText(d.getString(R.string.subdivisions,division));
         level.setText(d.getString(R.string.percent,volume));
-        origin.setText(String.format(Locale.ROOT,"Beat offset   %d ms",anchorMs));
+        origin.setText(d.getString(R.string.beat_offset,anchorMs));
     }
     private void setTempo(int value){
         bpm=min(260,max(30,value));changed();
@@ -142,9 +148,12 @@ final class ClickEditor {
         LinearLayout rhythm=d.row(),accents=d.row();
         sound=d.button("",d.TILE,()->d.choose("Click sound",Signal.VOICES,i->{voice=i;changed();}));
         meter=d.button("",d.TILE,()->d.choose("Beats per bar",new String[]{"1","2","3","4","5","6","7","8","9","10","11","12"},i->{beats=i+1;populateAccents(accents);changed();}));
-        divide=d.button("",d.TILE,()->d.choose("Clicks per beat",new String[]{"One","Two","Triplets","Four"},i->{division=i+1;changed();}));
-        d.expand(rhythm,sound,1.4f);d.expand(rhythm,meter,1.15f);d.expand(rhythm,divide,.7f);
+        divide=d.button("",d.TILE,()->d.choose("Clicks per beat",Signal.DIVISIONS,i->{division=i+1;changed();}));
+        d.pad(divide,3,2);divide.setTextSize(13);
+        d.expand(rhythm,sound,1.12f);d.expand(rhythm,meter);
+        if(!d.narrowLabels())d.expand(rhythm,divide,1.32f);
         d.add(panel,rhythm,10);
+        if(d.narrowLabels())d.add(panel,divide,4);
         LinearLayout beatRow=d.row();
         beatRow.addView(d.text("Accents  ",14,d.MUTED,false));
         populateAccents(accents);
@@ -174,7 +183,11 @@ final class ClickEditor {
     private void pick(Dialog sheet){
         if(tracks.size()==1){analyze(sheet,tracks.get(0));return;}
         String[] names=new String[tracks.size()];
-        for(int i=0;i<names.length;i++)names[i]=String.format(Locale.ROOT,"Layer %d   ·   %.1f s",i+1,tracks.get(i).frames()/48000.0);
+        for(int i=0;i<names.length;i++){
+            Timeline.Take t=tracks.get(i);
+            String label=LayerTags.description(t);
+            names[i]=String.format(Locale.ROOT,"%s   ·   %.1f s",label.isEmpty()?t.label(i):label,t.frames()/48000.0);
+        }
         d.choose("Detect from layer",names,i->analyze(sheet,tracks.get(i)));
     }
     private void analyze(Dialog sheet,Timeline.Take take){

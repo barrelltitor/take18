@@ -19,7 +19,10 @@ final class MixTransfer {
     MixTransfer(Desk desk){d=desk;}
 
     void menu(){
-        d.choose("Share mix",new String[]{"Audio · M4A","Editable mix · .mtmix","Save WAV…","Import mix…"},choice->{
+        int total=d.studio.tracks.size();
+        long count=d.studio.tracks.stream().filter(Timeline.Take::included).count();
+        String selection=count<total?" · "+count+"/"+total+" tracks":"";
+        d.choose("Share mix",new String[]{"Audio · M4A"+selection,"Editable mix · .mtmix","Save WAV"+selection+"…","Import mix…"},choice->{
             if(choice==3){pick();return;}
             if(choice==2){d.studio.saveWave();return;}
             if(d.engine.mode==Engine.Mode.RECORD){d.toast("Finish recording first.");return;}
@@ -30,15 +33,17 @@ final class MixTransfer {
             if(mix.layers.isEmpty()){d.toast("Record or add a layer first.");return;}
             d.book.collect(mix,studio.project);
             if(choice==0){
-                if(mix.layers.stream().noneMatch(t->!t.muted&&t.gain>0&&t.start()+t.frames()>0)){
+                if(Timeline.duration(mix.layers,true)==0){
                     d.toast("Unmute a layer and turn up its volume first.");return;
                 }
                 mix.notes.clear();
                 send(mix,false);return;
             }
             new ClickEditor(d,studio.project,studio.tracks).collect(mix);
+            String message="Includes all original recordings, even parts you can’t hear in the mix.";
+            if(mix.needsLayerSettings())message+="\n\nOlder versions of Take18 can’t open this mix.";
             AlertDialog.Builder confirm=new AlertDialog.Builder(d).setTitle("Share editable mix?")
-                .setMessage("Includes "+mix.layers.size()+" layers, even muted parts and audio outside the mix. Your friend can edit each layer in Take18.");
+                .setMessage(message);
             CheckBox notes=new CheckBox(d);
             if(!mix.notes.isEmpty()){
                 notes.setText(d.getString(R.string.include_notes,mix.notes.size()));
@@ -90,8 +95,12 @@ final class MixTransfer {
         d.startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*")
             .addCategory(Intent.CATEGORY_OPENABLE),OPEN);
     }
+    static boolean incoming(Intent intent){
+        return intent!=null&&(intent.getFlags()&Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)==0&&
+            (Intent.ACTION_VIEW.equals(intent.getAction())||Intent.ACTION_SEND.equals(intent.getAction()));
+    }
     void receive(Intent intent){
-        if(intent==null||(intent.getFlags()&Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY)!=0)return;
+        if(!incoming(intent))return;
         if(Intent.ACTION_VIEW.equals(intent.getAction()))offer(intent.getData());
         if(Intent.ACTION_SEND.equals(intent.getAction()))offer(IntentCompat.getParcelableExtra(intent,Intent.EXTRA_STREAM,Uri.class));
     }
@@ -119,6 +128,7 @@ final class MixTransfer {
         SharedPreferences.Editor change=d.prefs.edit().putString("mix"+id,tracks.toString())
             .putInt("mixCount",id).putInt("project",id);
         ClickEditor.restore(change,id,mix);
+        for(Timeline.Take take:mix.layers)Studio.rememberLabel(change,take);
         change.apply();
         Desk active=d.app.desk;
         (active==null?d:active).book.importNotes(mix,id);

@@ -14,7 +14,6 @@ import static dev.titor.toolkit.Desk.*;
 final class Notebook {
     static final int SONGS=0,NOTES=1,LYRICS=2,FRETBOOK=3;
     private static final String[] PAGES={"My songs","Notes","Lyrics","Fretbook"};
-    private static final String[] KINDS={"Note","Lyrics","Chords","Riff"};
     private final Desk d;
     private final SharedPreferences data;
     private final Map<String,String> songs=new LinkedHashMap<>();
@@ -31,12 +30,19 @@ final class Notebook {
     void detach(){writing=null;selectedMix=0;noteButtons.clear();}
     private String selectedAudio(){return selectedMix==0?"":"mix:"+selectedMix;}
     private boolean running(){return d.engine.mode==Engine.Mode.PLAY||d.engine.mode==Engine.Mode.RECORD;}
+    void refreshWriting(){if(writing!=null)showWriting();}
     private boolean canLeave(){
         if(!running())return true;
         d.toast("Stop the mix before switching songs.");return false;
     }
     private void showWriting(){
         writing.removeAllViews();
+        boolean any=entries.values().stream().anyMatch(e->current.equals(e.song));
+        if(!any){
+            if(selectedMix==0)d.add(writing,d.text(d.getString(R.string.empty_song),15,d.MUTED,false),18);
+            return;
+        }
+        d.add(writing,d.modern?d.eyebrow("Writing"):d.text("Writing",21,d.TEXT,true),16);
         for(Entry entry:sorted())if(current.equals(entry.song))noteItem(writing,entry);
     }
     void finished(){
@@ -46,12 +52,12 @@ final class Notebook {
     private void listen(Entry e){
         if(running()){d.engine.stop();return;}
         String ref=e.audio.isEmpty()?selectedAudio():e.audio;
-        if(ref.isEmpty())return;
+        if(!available(ref))return;
         if(!d.studio.idle())return;
         List<Timeline.Take> parts=ref.startsWith("mix:")?
             d.studio.readMix(Integer.parseInt(ref.substring(4))):
             Collections.singletonList(new Timeline.Take(new File(d.studio.folder,ref)));
-        if(parts.stream().noneMatch(t->!t.muted&&t.gain>0&&t.frames()>0)){
+        if(Timeline.duration(parts,true)==0){
             d.toast("No audible recording available.");return;
         }
         if(d.app.play(parts,0,e.name())){
@@ -61,38 +67,45 @@ final class Notebook {
     int page;
     private static final class Entry {
         String id=UUID.randomUUID().toString(),title="",body="",song="",audio="";
-        int kind;
+        NoteKind kind=NoteKind.NOTE;
         long updated;
         Entry(){}
-        Entry(String key,String json)throws JSONException{
+        Entry(String key,JSONArray a)throws JSONException{
             id=key;
-            JSONArray a=new JSONArray(json);
             title=a.getString(0);body=a.getString(1);song=a.getString(2);audio=a.getString(3);
-            kind=a.getInt(4);updated=a.getLong(5);
-            if(kind<0||kind>=KINDS.length)throw new JSONException("Unknown note format");
+            kind=NoteKind.fromId(a.getInt(4));updated=a.getLong(5);
+            if(kind==null)throw new JSONException("Unknown note format");
         }
         String encode(){
-            return new JSONArray().put(title).put(body).put(song).put(audio).put(kind).put(updated).toString();
+            return new JSONArray().put(title).put(body).put(song).put(audio).put(kind.id).put(updated).toString();
         }
         String name(){
             if(!title.trim().isEmpty())return title.trim();
             String line=body.trim().split("\n",2)[0];
-            return line.isEmpty()?KINDS[kind]:line.substring(0,Math.min(64,line.length()));
+            return line.isEmpty()?kind.label:line.substring(0,Math.min(64,line.length()));
         }
     }
 
     Notebook(Desk desk){
         d=desk;
         data=d.app.store("songbook");
+        SharedPreferences.Editor migration=null;
         for(Map.Entry<String,?> row:data.getAll().entrySet()){
             String key=row.getKey(),value=row.getValue().toString();
             if(key.startsWith("song:"))songs.put(key,value);
             if(key.startsWith("note:")){
                 try{
-                    Entry e=new Entry(key.substring(5),value);entries.put(e.id,e);
+                    JSONArray fields=new JSONArray(value);
+                    Entry e=new Entry(key.substring(5),fields);entries.put(e.id,e);
+                    // Change only the old type, retaining the attachment, timestamp and any extra fields.
+                    if(fields.getInt(4)!=e.kind.id){
+                        if(migration==null)migration=data.edit();
+                        migration.putString(key,fields.put(4,e.kind.id).toString());
+                    }
                 }catch(JSONException bad){d.toast("A saved note could not be opened.");}
             }
         }
+        if(migration!=null)migration.apply();
     }
     void flush(){if(pending!=null){d.ui.removeCallbacks(pending);pending.run();}}
     private void save(Entry e){
@@ -177,13 +190,16 @@ final class Notebook {
         d.expand(row,heading);Button add=d.button(action,d.TEXT,run);
         if(d.modern)d.pad(add,16,2);row.addView(add);d.add(box,row,8);
     }
-    private void item(LinearLayout list,String title,String sub,String body,Runnable run){
+    private void item(LinearLayout list,String title,String sub,String body,boolean tab,Runnable run){
         LinearLayout row=d.column();d.pad(row,3,12);
         if(!sub.isEmpty())row.addView(d.text(sub,13,d.BRASS,false));
-        TextView name=d.text(title,18,d.TEXT,true);name.setMaxLines(2);name.setEllipsize(TextUtils.TruncateAt.END);
-        d.add(row,name,3);
+        if(!title.isEmpty()){
+            TextView name=d.text(title,18,d.TEXT,true);name.setMaxLines(2);name.setEllipsize(TextUtils.TruncateAt.END);
+            d.add(row,name,3);
+        }
         if(!body.isEmpty()){
-            TextView preview=d.text(body,15,d.MUTED,false);preview.setMaxLines(2);
+            TextView preview=d.text(body,15,title.isEmpty()?d.TEXT:d.MUTED,false);preview.setMaxLines(2);
+            if(tab)preview.setTypeface(Typeface.MONOSPACE);
             preview.setEllipsize(TextUtils.TruncateAt.END);d.add(row,preview,4);
         }
         row.setOnClickListener(v->run.run());row.setFocusable(true);
@@ -199,10 +215,13 @@ final class Notebook {
         }else{list.addView(row);d.rule(list);}
     }
     private void noteItem(LinearLayout list,Entry e){
-        String tag=KINDS[e.kind];
+        String tag=e.kind.label;
         if(!e.song.isEmpty()&&!e.song.equals(current))tag+="   ·   "+songs.get(e.song);
-        if(!e.audio.isEmpty())tag+="   ·   "+audioName(e.audio);
-        item(list,e.name(),tag,e.title.trim().isEmpty()?"":e.body.trim(),()->edit(e));
+        if(available(e.audio))tag+="   ·   "+audioName(e.audio);
+        boolean tab=e.kind==NoteKind.CHORDS_TAB,untitled=e.title.trim().isEmpty();
+        String title=tab&&untitled&&!e.body.trim().isEmpty()?"":e.name();
+        String preview=tab?e.body:untitled?"":e.body.trim();
+        item(list,title,tag,preview,tab,()->edit(e));
     }
     private static TextWatcher watch(Runnable action){
         return new TextWatcher(){
@@ -236,13 +255,15 @@ final class Notebook {
             b.setTextColor(page==i?d.BRASS:d.MUTED);d.pad(b,1,0);b.setTextSize(14);
             d.expand(bar,b,i==LYRICS||i==NOTES?1:1.26f);
         }
-        if(!d.modern||page!=SONGS||current.isEmpty()){host.addView(bar);d.rule(host);}
-
-        ScrollView scroll=new ScrollView(d);LinearLayout box=d.column();d.pad(box,17,10);
+        boolean inSong=page==SONGS&&!current.isEmpty();
+        if(!d.modern||!inSong){host.addView(bar);d.rule(host);}
+        if(inSong)host.addView(songHeader());
+        ScrollView scroll=new ScrollView(d);LinearLayout box=d.column();
+        d.pad(box,inSong?12:17,inSong?2:10);
         host.addView(scroll,new LinearLayout.LayoutParams(MATCH,0,1));scroll.addView(box);
-        if(page==SONGS&&!current.isEmpty()){songPage(box);return;}
+        if(inSong){songPage(box);return;}
         if(page==SONGS)head(box,"My songs","+ Song",()->nameSong("",this::detail));
-        else head(box,page==LYRICS?"Lyrics":"All notes",page==LYRICS?"+ Lyrics":"+ Note",()->create("",page==LYRICS?1:0,""));
+        else head(box,page==LYRICS?"Lyrics":"All notes",page==LYRICS?"+ Lyrics":"+ Note",()->create("",page==LYRICS?NoteKind.LYRICS:NoteKind.NOTE,""));
         EditText find=d.field(page==SONGS?"Find a song":"Search titles, text or song",false);
         find.setText(filter);d.add(box,find,8);
         LinearLayout list=d.column();box.addView(list);
@@ -262,54 +283,73 @@ final class Notebook {
             for(String id:ids){
                 if(!q.isEmpty()&&!Library.fold(songs.get(id)).contains(q))continue;
                 int n=notes.getOrDefault(id,0),m=mixes.getOrDefault(id,0);
-                item(list,songs.get(id),"",n+(n==1?" note":" notes")+"   ·   "+m+(m==1?" mix":" mixes"),()->detail(id));
+                item(list,songs.get(id),"",n+(n==1?" note":" notes")+"   ·   "+m+(m==1?" mix":" mixes"),false,()->detail(id));
             }
         }else for(Entry e:sorted()){
-            if(page==LYRICS&&e.kind!=1)continue;
-            if(q.isEmpty()||Library.fold(e.title+" "+e.body+" "+songs.getOrDefault(e.song,"")+" "+KINDS[e.kind]).contains(q))noteItem(list,e);
+            if(page==LYRICS&&e.kind!=NoteKind.LYRICS)continue;
+            if(q.isEmpty()||Library.fold(e.title+" "+e.body+" "+songs.getOrDefault(e.song,"")+" "+e.kind.searchTerms()).contains(q))noteItem(list,e);
         }
         if(list.getChildCount()==0)d.add(list,d.text(!q.isEmpty()?"No matches.":page==SONGS?
             "Start a song to keep lyrics, chords and recordings together. For a loose idea, open Notes.":page==LYRICS?
-            "Start a lyric here or choose Lyrics when editing a note.":"Capture a riff, a chord change or a few lines. You can choose a song later.",16,d.MUTED,false),18);
+            "Start a lyric here or choose Lyrics when editing a note.":"Write down chords, tab or a few lines. You can choose a song later.",16,d.MUTED,false),18);
     }
     private int mixCount(){return d.prefs.getInt("mixCount",1);}
-    private void songPage(LinearLayout box){
-        LinearLayout nav=d.row();
-        d.expand(nav,d.button("‹  My songs",d.BG,()->{if(canLeave())detail("");}));
-        d.expand(nav,d.button("Rename",d.BG,()->{if(canLeave())nameSong(current,this::detail);}));
-        d.expand(nav,d.button("Remove",d.BG,()->{if(canLeave())removeSong();}));
-        if(d.modern){
-            nav.removeViews(1,2);((Button)nav.getChildAt(0)).setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
-            nav.addView(d.button("Edit song  ▾",d.BG,()->{
-                if(canLeave())d.choose("Edit song",new String[]{"Rename","Remove"},i->{
-                    if(i==0)nameSong(current,this::detail);else removeSong();
-                });
+    private LinearLayout songHeader(){
+        LinearLayout bar=d.row();d.pad(bar,4,4);
+        bar.addView(d.iconAction(R.drawable.back,"My songs",()->{if(canLeave())detail("");}));
+        String name=songs.get(current);
+        if(d.modern&&d.getResources().getConfiguration().screenWidthDp>=380&&!d.narrowLabels()){
+            bar.addView(new Sleeve(d,name),d.dp(34),d.dp(34));
+            d.gap(bar,8);
+        }
+        TextView title=d.text(name,d.narrowLabels()?17:19,d.TEXT,true);d.heading(title);
+        title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);
+        d.expand(bar,title);
+        Button add=d.button(d.getString(R.string.song_add),d.BG,this::addToSong);
+        add.setTextColor(d.BRASS);d.pad(add,9,0);
+        bar.addView(add);
+        bar.addView(d.iconAction(R.drawable.more,d.getString(R.string.song_actions),this::songOptions));
+        return bar;
+    }
+    private void menu(String title,LinkedHashMap<String,Runnable> items){
+        String[] labels=items.keySet().toArray(new String[0]);
+        d.choose(title,labels,i->items.get(labels[i]).run());
+    }
+    private void songOptions(){
+        LinkedHashMap<String,Runnable> options=new LinkedHashMap<>();
+        if(selectedMix!=0)d.studio.mixOptions(options);
+        options.put("Rename",()->{if(canLeave())nameSong(current,this::detail);});
+        options.put("Remove",()->{if(canLeave())removeSong();});
+        menu(d.getString(R.string.song_actions),options);
+    }
+    private void addToSong(){
+        LinkedHashMap<String,Runnable> options=new LinkedHashMap<>();
+        for(NoteKind kind:new NoteKind[]{NoteKind.LYRICS,NoteKind.CHORDS_TAB,NoteKind.NOTE}){
+            options.put(kind.label,()->create(current,kind,selectedAudio()));
+        }
+        if(!running()){
+            options.put("Saved take",()->d.studio.pick(take->{
+                if(selectedMix==0)attachMix(mixCount()+1);
+                if(selectedMix!=0&&selectedMix==d.studio.project)d.studio.accept(take);
             }));
+            options.put("New mix",()->attachMix(mixCount()+1));
+            for(int i=1;i<=mixCount();i++)if(songOf(i).isEmpty()&&d.studio.hasAudio(i)){
+                options.put("Link existing mix",this::pickMix);break;
+            }
         }
-        box.addView(nav);
-        TextView title=d.text(songs.get(current),29,d.TEXT,false);d.heading(title);
-        if(d.modern){
-            LinearLayout identity=d.row();identity.addView(new Sleeve(d,songs.get(current)),d.dp(54),d.dp(54));
-            d.gap(identity,10);d.expand(identity,title);d.add(box,identity,4);
-        }else d.add(box,title,4);
-        LinearLayout actions=d.row();
-        for(int i:new int[]{1,2,3,0}){
-            int kind=i;d.expand(actions,d.button("+ "+KINDS[i],d.TILE,()->create(current,kind,selectedAudio())));
-        }
-        d.add(box,actions,14);
+        menu("Add to song",options);
+    }
+    private void songPage(LinearLayout box){
         List<Integer> linked=new ArrayList<>();
         for(int i=1;i<=mixCount();i++)if(current.equals(songOf(i)))linked.add(i);
         LinearLayout mix=d.column();
         d.add(box,mix,0);
-        if(linked.isEmpty()){
-            d.add(mix,d.button("+ Add or link a mix",d.TILE,this::pickMix),12);
-        }else{
+        if(!linked.isEmpty()){
             int saved=data.getInt("selected:"+current,0);
             if(d.app.playingInSong)saved=d.app.project;
             selectedMix=linked.contains(saved)?saved:linked.get(0);
-            d.studio.attach(mix,selectedMix);
+            d.studio.attach(mix,selectedMix,linked.size()>1);
         }
-        d.add(box,d.modern?d.eyebrow("Writing"):d.text("Writing",21,d.TEXT,true),16);
         writing=d.column();box.addView(writing);showWriting();
     }
     void chooseMix(LinearLayout panel){
@@ -319,24 +359,23 @@ final class Notebook {
         for(int i=1;i<=mixCount();i++)if(current.equals(songOf(i))){
             ids.add(i);names.add("Mix "+i+(i==selectedMix?"  ✓":""));
         }
-        names.add("+ Add or link a mix");
         d.choose("Song mixes",names.toArray(new String[0]),i->{
-            if(i==ids.size()){pickMix();return;}
-            selectMix(ids.get(i));d.studio.attach(panel,selectedMix);
+            selectMix(ids.get(i));d.studio.attach(panel,selectedMix,true);
         });
     }
     private void selectMix(int id){
         selectedMix=id;data.edit().putInt("selected:"+current,id).apply();
     }
+    private void attachMix(int id){
+        if(!d.studio.idle())return;
+        if(id==mixCount()+1)d.prefs.edit().putInt("mixCount",id).apply();
+        link(id,current);selectMix(id);refresh();
+    }
     private void pickMix(){
-        if(!canLeave())return;
-        List<Integer> ids=new ArrayList<>();List<String> names=new ArrayList<>();names.add("+ New mix");
-        for(int i=1;i<=mixCount();i++)if(songOf(i).isEmpty()){ids.add(i);names.add("Mix "+i);}
-        d.choose("Link a mix",names.toArray(new String[0]),i->{
-            int id=i==0?mixCount()+1:ids.get(i-1);
-            if(i==0)d.prefs.edit().putInt("mixCount",id).apply();
-            link(id,current);selectMix(id);refresh();
-        });
+        if(!d.studio.idle())return;
+        List<Integer> ids=new ArrayList<>();List<String> names=new ArrayList<>();
+        for(int i=1;i<=mixCount();i++)if(songOf(i).isEmpty()&&d.studio.hasAudio(i)){ids.add(i);names.add("Mix "+i);}
+        d.choose("Link a mix",names.toArray(new String[0]),i->attachMix(ids.get(i)));
     }
     private void removeSong(){
         new AlertDialog.Builder(d).setTitle("Remove "+songs.get(current)+"?")
@@ -348,16 +387,29 @@ final class Notebook {
                 change.apply();songs.remove(current);detail("");
             }).show();
     }
+    // Keep the stored link for Undo or a later restore. Empty slots aren't recordings.
+    private boolean available(String audio){
+        if(audio.isEmpty())return false;
+        if(audio.startsWith("mix:")){
+            try{return d.studio.hasAudio(Integer.parseInt(audio.substring(4)));}
+            catch(NumberFormatException missing){return false;}
+        }
+        if(!audio.endsWith(".pcm")||!audio.equals(new File(audio).getName()))return false;
+        File take=new File(d.studio.folder,audio);
+        return take.isFile()&&take.length()>=2;
+    }
     private String audioName(String audio){
         if(audio.isEmpty())return "Attach audio";
         if(audio.startsWith("mix:"))return "Mix "+audio.substring(4);
         File f=new File(d.studio.folder,audio);
+        String label=LayerTags.description(d.studio.savedTake(f));
+        if(!label.isEmpty())return label;
         return "Take · "+android.text.format.DateFormat.format("MMM d, HH:mm:ss",f.lastModified());
     }
     private void pickAudio(java.util.function.Consumer<String> done){
         List<String> files=new ArrayList<>();files.add("");
-        for(int i=1;i<=mixCount();i++)files.add("mix:"+i);
-        File[] takes=d.studio.folder.listFiles(f->f.getName().endsWith(".pcm")&&f.length()>0);
+        for(int i=1;i<=mixCount();i++)if(d.studio.hasAudio(i))files.add("mix:"+i);
+        File[] takes=d.studio.folder.listFiles(f->f.getName().endsWith(".pcm")&&f.isFile()&&f.length()>=2);
         if(takes!=null){
             Arrays.sort(takes,Comparator.comparingLong(File::lastModified).reversed());
             for(File f:takes)files.add(f.getName());
@@ -371,10 +423,10 @@ final class Notebook {
         Button button=d.button("",d.TILE,()->{
             List<Entry> linked=new ArrayList<>();
             for(Entry e:sorted())if(audio.equals(e.audio))linked.add(e);
-            if(linked.isEmpty()){create(songOf(mix),0,audio);return;}
+            if(linked.isEmpty()){create(songOf(mix),NoteKind.NOTE,audio);return;}
             String[] options=new String[linked.size()+1];options[0]="+ New note";
             for(int i=0;i<linked.size();i++)options[i+1]=linked.get(i).name();
-            d.choose(label,options,i->{if(i==0)create(songOf(mix),0,audio);else edit(linked.get(i-1));});
+            d.choose(label,options,i->{if(i==0)create(songOf(mix),NoteKind.NOTE,audio);else edit(linked.get(i-1));});
         });
         noteButtons.put(button,audio);
         return button;
@@ -391,7 +443,7 @@ final class Notebook {
             button.setTextColor(count==0?d.TEXT:d.BRASS);
         });
     }
-    private void create(String song,int kind,String audio){
+    private void create(String song,NoteKind kind,String audio){
         Entry e=new Entry();e.kind=kind;e.song=song;e.audio=audio;edit(e);
     }
     private void edit(Entry e){
@@ -407,8 +459,8 @@ final class Notebook {
         LinearLayout box=d.column();d.pad(box,15,8);
         shell.addView(box,MATCH,MATCH);
         LinearLayout bar=d.row();
-        Button kind=d.button(KINDS[e.kind]+"  ▾",d.TILE,()->{});
-        d.expand(bar,kind,1.3f);
+        Button kind=d.button("",d.TILE,()->{});
+        d.pad(kind,4,2);d.expand(bar,kind,1.7f);
         d.expand(bar,d.button("Delete",d.BG,()->new AlertDialog.Builder(d).setTitle("Delete this note?")
             .setMessage("Any linked recording stays in Tracks.").setNegativeButton("Cancel",null)
             .setPositiveButton("Delete",(a,b)->{
@@ -435,18 +487,19 @@ final class Notebook {
         preview=d.button(d.getString(R.string.play_link),d.TILE,()->listen(e));
         footer.addView(preview);box.addView(footer);
         updatePreview=()->{
-            preview.setVisibility(!running()&&e.audio.isEmpty()&&selectedMix==0?View.GONE:View.VISIBLE);
+            preview.setVisibility(running()||available(e.audio.isEmpty()?selectedAudio():e.audio)?View.VISIBLE:View.GONE);
             preview.setText(running()?R.string.stop_link:e.audio.isEmpty()?R.string.play_mix:R.string.play_link);
         };
         Runnable labels=()->{
-            kind.setText(String.format(Locale.ROOT,"%s  ▾",KINDS[e.kind]));
+            kind.setText(String.format(Locale.ROOT,"%s  ▾",e.kind.label));
             song.setText(songs.getOrDefault(e.song,"Choose song"));
-            audio.setText(audioName(e.audio));
+            audio.setText(available(e.audio)?audioName(e.audio):"Attach audio");
             updatePreview.run();
-            body.setHint(new String[]{"Write an idea…","Write your lyrics…","Enter a chord progression…","Write a riff or paste tab…"}[e.kind]);
-            body.setTypeface(e.kind>=2?Typeface.MONOSPACE:Typeface.DEFAULT);
-            body.setTextSize(e.kind>=2?16:18);
-            body.setHorizontallyScrolling(e.kind>=2);
+            body.setHint(e.kind.hint);
+            boolean tab=e.kind==NoteKind.CHORDS_TAB;
+            body.setTypeface(tab?Typeface.MONOSPACE:Typeface.DEFAULT);
+            body.setTextSize(tab?16:18);
+            body.setHorizontallyScrolling(tab);
         };
         labels.run();
         Runnable persist=()->{
@@ -458,7 +511,12 @@ final class Notebook {
             d.ui.removeCallbacks(persist);pending=persist;d.ui.postDelayed(persist,350);
         };
         title.addTextChangedListener(watch(changed));body.addTextChangedListener(watch(changed));
-        kind.setOnClickListener(v->d.choose("Writing type",KINDS,i->{e.kind=i;labels.run();changed.run();}));
+        kind.setOnClickListener(v->{
+            NoteKind[] kinds=NoteKind.values();
+            String[] names=new String[kinds.length];
+            for(int i=0;i<kinds.length;i++)names[i]=kinds[i].label;
+            d.choose("Writing type",names,i->{e.kind=kinds[i];labels.run();changed.run();});
+        });
         song.setOnClickListener(v->chooseSong(id->{e.song=id;labels.run();changed.run();}));
         audio.setOnClickListener(v->{
             if(listening){d.toast("Stop playback to change the attachment.");return;}

@@ -26,6 +26,14 @@ public final class Toolkit extends Application {
     String title;
     final Engine engine=new Engine((take,error)->main.post(()->finished(take,error)));
     private int recordingMix;
+    private static void appendRecording(JSONArray rows,Timeline.Take take)throws JSONException{
+        // A pending recording may still be appended to a build 30 mix before its first edit.
+        JSONArray next=Studio.encode(take);
+        for(int i=0;i<rows.length();i++)if(rows.getJSONArray(i).optBoolean(10,false)){
+            next.put(10,true);break;
+        }
+        rows.put(next);
+    }
     void record(int mix,List<Timeline.Take> tracks,File file){
         if(!engineIdle())return;
         SharedPreferences state=store("desk");
@@ -59,6 +67,7 @@ public final class Toolkit extends Application {
         recordingMix=0;
         if(take!=null&&take.frames()>0){
             SharedPreferences prefs=store("desk");
+            take.noise=prefs.getInt("takeNoise",0);
             if(take.overdub){
                 int unknown=OverdubTiming.UNKNOWN;
                 String key=take.timingKey();
@@ -78,8 +87,9 @@ public final class Toolkit extends Application {
                 String key="mix"+destination;
                 try{
                     JSONArray rows=new JSONArray(prefs.getString(key,"[]"));
-                    rows.put(Studio.encode(take));
+                    appendRecording(rows,take);
                     prefs.edit().putString(key,rows.toString()).apply();
+                    if(desk!=null)desk.studio.audioChanged(destination);
                 }catch(JSONException badMix){
                     error="Recording saved under + Take. Could not open the original mix.";
                 }
@@ -104,13 +114,18 @@ public final class Toolkit extends Application {
                 JSONArray rows=new JSONArray(state.getString("mix"+mix,"[]"));
                 boolean found=false;
                 for(int i=0;i<rows.length();i++)found|=pending.equals(rows.getJSONArray(i).getString(0));
-                if(!found)rows.put(Studio.encode(new Timeline.Take(file)));
+                if(!found){
+                    Timeline.Take recovered=new Timeline.Take(file);
+                    recovered.noise=state.getInt("takeNoise",0);
+                    appendRecording(rows,recovered);
+                }
                 change.putString("mix"+mix,rows.toString()).putInt("recovered",mix);
             }catch(JSONException invalid){change.putInt("recovered",-1);}
             // A temporarily missing volume must not erase the only recovery pointer.
             if(file.isFile())change.apply();
         }
         engine.audio=getSystemService(AudioManager.class);
+        engine.selectedInput=MicInput.load(engine.audio,state);
         engine.repeat=store("desk").getBoolean("repeat",false);
     }
     boolean play(List<Timeline.Take> parts,int mix,String label){

@@ -7,6 +7,15 @@ import org.junit.rules.TemporaryFolder;
 import static org.junit.Assert.*;
 
 public class PracticeTest {
+    @Test public void renameUndoAndRedoFollowOnlyTheRename(){
+        History h=new History();
+        String[] label={"Lead"};
+        h.change("A","B",forward->label[0]=forward?"Lead":"Guitar");
+        h.change("B","C");
+        assertEquals("B",h.move("C",false));assertEquals("Lead",label[0]);
+        assertEquals("A",h.move("B",false));assertEquals("Guitar",label[0]);
+        assertEquals("B",h.move("A",true));assertEquals("Lead",label[0]);
+    }
     @Rule public TemporaryFolder temp=new TemporaryFolder();
     @Test public void delayedChirpsInNoise()throws Exception{
         short[] pcm=new short[Calibration.END];
@@ -21,6 +30,9 @@ public class PracticeTest {
     @Test public void tuningNotes(){
         assertArrayEquals(new int[]{38,45,50,55,59,64},Tuning.parse("d2 A2 D3 G3 B3 E4"));
         assertArrayEquals(new int[]{39,39,39,39},Tuning.parse("D#2 Eb2 D♯2 E♭2"));
+        assertArrayEquals(new int[]{21,76,88,100,112},Tuning.parse("A0 E5 E6 E7 E8"));
+        assertThrows(IllegalArgumentException.class,()->Tuning.parse("F8"));
+        assertThrows(IllegalArgumentException.class,()->Tuning.parse("G#0"));
         assertThrows(IllegalArgumentException.class,()->Tuning.parse("X3"));
         assertThrows(IllegalArgumentException.class,()->Tuning.parse(" "));
     }

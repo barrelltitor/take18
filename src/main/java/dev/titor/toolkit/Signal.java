@@ -5,6 +5,8 @@ import static java.lang.Math.*;
 
 final class Signal {
     static final int RATE=48000;
+    static final String[] DIVISIONS={"1 · Single click","2 · Eighth notes","3 · Triplets","4 · Sixteenth notes",
+        "5 · Quintuplets","6 · Sextuplets","7 · Septuplets","8 · Thirty-second notes"};
     static final String[] VOICES={"Rosewood","Claves","Rim","Brush","Bell","Pulse","Glass","Drum","Piano",
         "Backbeat","Funk","Toms","Snare","Hi-hat","Kick"};
     static final String[] NAMES={"C","C♯","D","D♯","E","F","F♯","G","G♯","A","A♯","B"};
@@ -59,6 +61,7 @@ final class Signal {
         // sample; keeping the residual integral avoids drift and late downbeats.
         private static final int MINUTE=60*RATE;
         private int remaining;
+        private int leadMeter,leadPending,leadBeat,counting;
         int bar=-1;
         private int index,step,release,activeDivisions=1;
         private double gain;
@@ -94,10 +97,15 @@ final class Signal {
             }
             return wave;
         }
-        boolean silent(int gap){return gap>0&&bar%(gap+1)==gap;}
-        void reset(){bar=-1;remaining=0;step=0;activeDivisions=1;sample=null;}
+        boolean silent(int gap){return bar>=0&&gap>0&&bar%(gap+1)==gap;}
+        void reset(){bar=-1;remaining=0;step=0;activeDivisions=1;sample=null;leadPending=counting=0;}
+        void countIn(int bars,int beats){
+            reset();leadMeter=beats;leadPending=beats*bars;
+        }
+        int countdown(){return counting;}
         // Rejoin the mix timeline when the monitor turns on during a take or loop.
         void align(long frame,Monitor click){
+            leadPending=counting=0;
             activeDivisions=click.division;
             int stride=click.bpm*activeDivisions;
             // A tick belongs to the first sample on or after its exact time.
@@ -113,6 +121,15 @@ final class Signal {
         }
         int tick(int bpm,int beats,int divisions,int voice,int accentMask){
             if(remaining<=0){
+                counting=leadPending;
+                if(counting>0){
+                    // A plain pulse on each beat. Keep the fractional remainder
+                    // so the first real bar starts on the same sample clock.
+                    leadBeat=(leadMeter-leadPending%leadMeter)%leadMeter;
+                    leadPending--;
+                    accentMask=1;
+                    divisions=1;
+                }
                 // Finish this beat on its original grid. At the boundary retain the
                 // beat number, even when the number of clicks per beat changes.
                 if(step%activeDivisions==0){
@@ -122,8 +139,8 @@ final class Signal {
                     activeDivisions=divisions;
                 }
                 divisions=activeDivisions;
-                if(step==0)bar++;
-                int beat=step/divisions;
+                if(step==0&&counting==0)bar++;
+                int beat=counting>0?leadBeat:step/divisions;
                 int kind=step%divisions!=0?2:(accentMask&(1<<beat))!=0?0:1;
                 if(voice<bank.length){
                     sample=bank[voice][kind];gain=1;
@@ -131,14 +148,16 @@ final class Signal {
                     sample=ClickSamples.select(voice,beat,step%divisions,divisions,kind);
                     gain=kind==0?1:kind==1?.74:.38;
                 }
+                // Let a player hear the first full beat even with no subdivisions.
+                if(counting>0)gain*=.65;
                 release=voice==ClickSamples.PIANO?1680:144;
-                index=0;step++;remaining+=MINUTE;
+                index=0;if(counting==0)step++;remaining+=MINUTE;
             }
             remaining-=bpm*activeDivisions;
             if(sample==null||index>=sample.length)return 0;
             // Fade the tail before the next subdivision even at high tempos.
             return (int)(sample[index++]*gain*min(1,max(0,remaining/(double)(bpm*activeDivisions*release))));
         }
-        int beat(){return max(0,step-1)/activeDivisions;}
+        int beat(){return counting>0?leadBeat:max(0,step-1)/activeDivisions;}
     }
 }

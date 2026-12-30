@@ -12,11 +12,11 @@ final class Tuning {
         int[] notes=new int[parts.length];
         for(int i=0;i<notes.length;i++){
             String p=parts[i];
-            if(!p.matches("[A-G][#B]?[0-6]"))throw new IllegalArgumentException();
+            if(!p.matches("[A-G][#B]?[0-8]"))throw new IllegalArgumentException();
             int key="C D EF G A B".indexOf(p.charAt(0));
             if(p.length()==3)key+=p.charAt(1)=='#'?1:-1;
             notes[i]=12*(1+p.charAt(p.length()-1)-'0')+key;
-            if(notes[i]<23||notes[i]>89)throw new IllegalArgumentException();
+            if(notes[i]<21||notes[i]>112)throw new IllegalArgumentException();
         }
         return notes;
     }
@@ -68,7 +68,7 @@ final class Tuning {
         dialog.getButton(-1).setOnClickListener(v->{
             String title=name.getText().toString().trim(),value=notes.getText().toString().trim();
             if(title.isEmpty()){name.setError("Name your tuning");return;}
-            try{parse(value);}catch(IllegalArgumentException ex){notes.setError("Use notes from B0 to F6, e.g. D2 A2 D3 G3 A3 D4");return;}
+            try{parse(value);}catch(IllegalArgumentException ex){notes.setError("Use notes from A0 to E8, e.g. D2 A2 D3 G3 A3 D4");return;}
             int pos=index>=0?index:custom.length();
             try{custom.put(pos,new JSONArray().put(title).put(value));}catch(JSONException e){return;}
             reload();dialog.dismiss();select(Desk.DEFAULTS.length+pos);

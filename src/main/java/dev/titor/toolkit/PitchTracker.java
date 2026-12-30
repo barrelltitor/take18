@@ -15,12 +15,40 @@ final class PitchTracker {
     }
     private static final int DECIMATION=4;
     static final int RATE=Signal.RATE/DECIMATION;
+    // At 12 kHz the top of the keyboard is close to Nyquist. A four-sample
+    // average folds loud upper partials back into the notes we're looking for.
+    // Evaluate the symmetric low-pass only at the retained sample positions.
+    // Narrow instrument ranges need much less rejection near 6 kHz. Keep
+    // their attack latency low instead of filtering every pluck for E8.
+    private static final double[] STRINGS=lowPass(16),FULL_RANGE=lowPass(128);
+    private double[] taps;
+    private final double[] input=new double[512];
+    private int cursor;
+    private static double[] lowPass(int half){
+        double[] taps=new double[half];
+        taps[0]=1.0/DECIMATION;
+        double total=taps[0];
+        for(int i=1;i<half;i++){
+            double a=PI*i/half;
+            taps[i]=sin(PI*i/DECIMATION)/(PI*i)*(.42+.5*cos(a)+.08*cos(2*a));
+            total+=2*taps[i];
+        }
+        for(int i=0;i<half;i++)taps[i]/=total*32768;
+        return taps;
+    }
+    private double decimate(){
+        int center=cursor-1-taps.length;
+        double sample=taps[0]*input[center&511];
+        for(int i=1;i<taps.length;i++)
+            sample+=taps[i]*(input[(center-i)&511]+input[(center+i)&511]);
+        return sample;
+    }
     private static final int HOP=RATE/100;
     private static final int N=2048, MAX=16*HOP, HISTORY=4;
     private static final int STEADY_HOPS=10, OCTAVE_HOPS=6;
-    private static final double STEP=2*PI/N;
+    private static final Spectrum FFT=new Spectrum(N);
     private final double[] real=new double[N],imag=new double[N],power=new double[N/2],
-        cosTable=new double[N/2],sinTable=new double[N/2],samples=new double[MAX],
+        samples=new double[MAX],
         block=new double[HOP],window=new double[MAX];
     private final double[] peaks=new double[N/2],background=new double[N/2];
     private final int[] ranked=new int[12];
@@ -31,24 +59,22 @@ final class PitchTracker {
     private Target target;
     private int filled,pending,decimation,lastSize,limit,phaseIndex;
     private long total;
-    private double sum,dc,floor,recentEnergy,blockEnergy;
+    private double dc,floor,recentEnergy,blockEnergy;
     private double minHz,maxHz,lastTone,lastStable;
     private int peakCount,bestPartial,steadyFrames,octaveFrames;
     private double strongest,best,result,coherence,energyScale;
     double phase;
 
-    PitchTracker(){
-        for(int i=0;i<N/2;i++){cosTable[i]=cos(STEP*i);sinTable[i]=sin(STEP*i);}
-    }
     private void reset(Target next){
         target=next;
         filter.reset();mains.reset();
         filled=pending=decimation=steadyFrames=octaveFrames=0;
-        lastTone=lastStable=recentEnergy=sum=dc=phase=0;
+        lastTone=lastStable=recentEnergy=dc=phase=0;
+        Arrays.fill(input,0);cursor=0;
         floor=.00016;
         Arrays.fill(background,0);
         Arrays.fill(phaseAt,-1);
-        minHz=27;maxHz=1700;
+        minHz=25.3;maxHz=5700;
         if(target.lock>=0||target.strings.length>0){
             int low=target.lock,high=target.lock;
             if(target.lock<0){
@@ -59,6 +85,7 @@ final class PitchTracker {
             minHz=max(minHz,Signal.hz(low-3.1,target.reference));
             maxHz=min(maxHz,Signal.hz(high+3.1,target.reference));
         }
+        taps=maxHz<=1700?STRINGS:FULL_RANGE;
         // Give the lowest strings at least four cycles once the attack settles.
         limit=minHz>=62?10*HOP:12*HOP;
         if(minHz<40&&target.strings.length>0)limit=MAX;
@@ -67,12 +94,13 @@ final class PitchTracker {
     double push(short[] pcm,int count,Target next){
         if(target!=next)reset(next);
         for(int i=0;i<count;i++){
-            sum+=pcm[i];
+            input[cursor]=pcm[i];
+            cursor=(cursor+1)&511;
             if(++decimation==DECIMATION){
-                double v=sum/(32768*DECIMATION);
+                double v=decimate();
                 dc+=.006*(v-dc);
                 block[pending++]=v-dc;
-                sum=0;decimation=0;
+                decimation=0;
                 if(pending==HOP){
                     processBlock();
                     pending=0;
@@ -117,28 +145,6 @@ final class PitchTracker {
         if(lastStable>0&&hz>0&&abs(hz-lastStable)<.04*hz)measurePhase(lastStable);
     }
 
-    private void fft(){
-        for(int i=0,j=0;i<N;i++){
-            if(i<j){
-                double t=real[i];real[i]=real[j];real[j]=t;
-                t=imag[i];imag[i]=imag[j];imag[j]=t;
-            }
-            int bit=N>>1;
-            while(bit>0&&(j&bit)!=0){j^=bit;bit>>=1;}
-            j|=bit;
-        }
-        for(int size=2;size<=N;size*=2){
-            int half=size/2;
-            for(int start=0;start<N;start+=size)for(int j=0;j<half;j++){
-                int k=j*(N/size),a=start+j,b=a+half;
-                double x=real[b]*cosTable[k]+imag[b]*sinTable[k];
-                double y=imag[b]*cosTable[k]-real[b]*sinTable[k];
-                real[b]=real[a]-x;imag[b]=imag[a]-y;
-                real[a]+=x;imag[a]+=y;
-            }
-        }
-    }
-
     private double estimate(int n){
         if(n!=lastSize){
             for(int i=0;i<n;i++)window[i]=.5-.5*cos(2*PI*i/(n-1));
@@ -157,7 +163,7 @@ final class PitchTracker {
             for(int k=0;k<background.length;k++)background[k]*=.75;
             return 0;
         }
-        fft();
+        FFT.transform(real,imag,false);
         energyScale=energy*n;
         findPeaks();
         savePhase();
@@ -174,7 +180,13 @@ final class PitchTracker {
             }
         }
         boolean held=abs(lastStable-result)<.022*result;
-        if(!held&&blockEnergy*n<.24*HOP*energy)result=0;
+        // A knock can have a resonant pitch but dies within a couple of
+        // blocks. Require a stronger tail while first acquiring the note.
+        // High piano keys can lose most of their energy before the second
+        // reading. Keep a clean upper-register peak for the two-hop check.
+        boolean highKey=result>1500&&coherence>.075&&bestPartial==1;
+        double tail=highKey?.055:n<=6*HOP?.44:.24;
+        if(!held&&blockEnergy*n<tail*HOP*energy)result=0;
         if(!held&&result>0&&!periodic(n))result=0;
         // A rejected loud harmonic may be part of the next pluck. Avoid
         // learning it as background just because a string is locked.

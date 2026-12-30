@@ -7,6 +7,7 @@ import java.util.zip.*;
 /** Versioned, streaming project file. No device file names or paths are serialized. */
 final class MixFile {
     private static final long HEADER=0x4d544d4958000001L; // MTMIX, version 1
+    private static final long LAYER_SETTINGS=0x4d544d4958000002L;
     private static final long MAX_BYTES=2L*1024*1024*1024;
     private static final int MAX_LAYERS=128,MAX_NOTES=1024,MAX_TEXT=2*1024*1024;
     final List<Timeline.Take> layers=new ArrayList<>();
@@ -14,8 +15,9 @@ final class MixFile {
     final List<Note> notes=new ArrayList<>();
     static final class Note {
         final String title,body;
-        final int kind,source; // -1 for a mix note, otherwise an index into files
-        Note(String title,String body,int kind,int source){
+        final NoteKind kind;
+        final int source; // -1 for a mix note, otherwise an index into files
+        Note(String title,String body,NoteKind kind,int source){
             this.title=title;this.body=body;this.kind=kind;this.source=source;
         }
     }
@@ -42,22 +44,36 @@ final class MixFile {
             dest.write(buffer,0,n);size-=n;
         }
     }
+    boolean needsLayerSettings(){
+        return division>4||layers.stream().anyMatch(t->t.noise!=0||!t.name.isEmpty()||!t.instrument.isEmpty());
+    }
     void write(OutputStream dest)throws IOException{
         if(layers.isEmpty()||layers.size()>MAX_LAYERS||notes.size()>MAX_NOTES)
             throw new IOException("Use 1–128 layers and up to 1024 notes.");
         if(title.length()>1024)throw new IOException("Shorten the song title first.");
+        checked(division,1,Signal.DIVISIONS.length);
         try(DataOutputStream out=new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(dest,65536),65536))){
-            out.writeLong(HEADER);out.writeUTF(title);
+            // Keep simple mixes readable by older Take18 installations.
+            boolean extended=needsLayerSettings();
+            // A v2 reader ignores every mute when any solo bit is set. Only use
+            // that bit for a true solo. Otherwise send the actual mute settings.
+            boolean single=layers.stream().filter(Timeline.Take::included).count()==1;
+            out.writeLong(extended?LAYER_SETTINGS:HEADER);out.writeUTF(title);
             for(int x:new int[]{bpm,beats,division,voice,mask,volume,anchor})out.writeInt(x);
             out.writeBoolean(click);out.writeInt(files.size());out.writeInt(layers.size());
             for(Timeline.Take t:layers){
                 out.writeInt(files.indexOf(t.file));out.writeInt(t.offset);out.writeInt(t.gain);
                 out.writeInt(t.pan);out.writeBoolean(t.muted);
+                if(extended){
+                    out.writeUTF(LayerTags.clean(t.name,LayerTags.NAME_LIMIT));
+                    out.writeUTF(LayerTags.clean(t.instrument,LayerTags.INSTRUMENT_LIMIT));
+                    out.writeBoolean(single&&t.solo&&t.included());out.writeByte(checked(t.noise,0,RoomNoise.LEVELS.length-1));
+                }
             }
             out.writeInt(notes.size());
             int budget=MAX_TEXT;
             for(Note note:notes){
-                out.writeInt(note.kind);out.writeInt(note.source);
+                out.writeInt(note.kind.id);out.writeInt(note.source);
                 for(String part:new String[]{note.title,note.body}){
                     byte[] data=part.getBytes("UTF-8");
                     budget-=data.length;
@@ -81,25 +97,38 @@ final class MixFile {
         boolean success=false;
         try{
             try(DataInputStream in=new DataInputStream(new BufferedInputStream(new GZIPInputStream(src,65536),65536))){
-                if(in.readLong()!=HEADER)throw new IOException("Unsupported Take18 mix version.");
+                long version=in.readLong();
+                boolean extended=version==LAYER_SETTINGS;
+                if(!extended&&version!=HEADER)throw new IOException("Unsupported Take18 mix version.");
                 m.title=in.readUTF().trim();checked(m.title.length(),0,1024);
                 m.bpm=checked(in.readInt(),30,260);m.beats=checked(in.readInt(),1,12);
-                m.division=checked(in.readInt(),1,4);m.voice=checked(in.readInt(),0,Signal.VOICES.length-1);
+                m.division=checked(in.readInt(),1,extended?Signal.DIVISIONS.length:4);m.voice=checked(in.readInt(),0,Signal.VOICES.length-1);
                 m.mask=checked(in.readInt(),0,4095);m.volume=checked(in.readInt(),0,100);
                 m.anchor=checked(in.readInt(),-3600000,3600000);m.click=in.readBoolean();
                 int count=checked(in.readInt(),1,MAX_LAYERS),layers=checked(in.readInt(),count,MAX_LAYERS);
                 for(int i=0;i<count;i++)m.files.add(new File(folder,"Take "+UUID.randomUUID()+".pcm"));
                 Set<File> used=new HashSet<>();
+                BitSet legacySolos=new BitSet();
                 for(int i=0;i<layers;i++){
                     File f=m.files.get(checked(in.readInt(),0,count-1));used.add(f);
                     Timeline.Take t=new Timeline.Take(f);
                     t.offset=checked(in.readInt(),-60000,60000);t.gain=checked(in.readInt(),0,125);
-                    t.pan=checked(in.readInt(),-100,100);t.muted=in.readBoolean();m.layers.add(t);
+                    t.pan=checked(in.readInt(),-100,100);t.muted=in.readBoolean();
+                    if(extended){
+                        t.name=LayerTags.clean(in.readUTF(),LayerTags.NAME_LIMIT);
+                        t.instrument=LayerTags.clean(in.readUTF(),LayerTags.INSTRUMENT_LIMIT);
+                        if(in.readBoolean())legacySolos.set(i);
+                        t.noise=checked(in.readUnsignedByte(),0,RoomNoise.LEVELS.length-1);
+                    }
+                    m.layers.add(t);
                 }
+                Timeline.restoreLegacySolos(m.layers,legacySolos);
                 if(used.size()!=count)throw new IOException("Unexpected recordings in mix.");
                 int total=checked(in.readInt(),0,MAX_NOTES),budget=MAX_TEXT;
                 for(int i=0;i<total;i++){
-                    int kind=checked(in.readInt(),0,3),source=checked(in.readInt(),-1,count-1);
+                    NoteKind kind=NoteKind.fromId(in.readInt());
+                    if(kind==null)throw new IOException("Unknown note type.");
+                    int source=checked(in.readInt(),-1,count-1);
                     String[] text=new String[2];
                     for(int j=0;j<2;j++){
                         int n=checked(in.readInt(),0,budget);budget-=n;

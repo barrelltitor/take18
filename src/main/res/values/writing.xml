@@ -3,4 +3,17 @@
     <string name="play_link">▶  Play audio</string>
     <string name="stop_link">■  Stop</string>
     <string name="play_mix">▶  Play mix</string>
+    <string name="song_add">+ Add</string>
+    <string name="song_actions">Song options</string>
+    <string name="unmute_all">Unmute all</string>
+    <string name="empty_song">Use + Add for lyrics, chords, tab or a recording</string>
+    <string name="sync_amount">Sync\n%1$d ms</string>
+    <string name="sync_done">Done</string>
+    <string name="sync_edit">Sync</string>
+    <string name="sync_enter">Set timing in milliseconds</string>
+    <string name="sync_reset">Reset</string>
+    <string name="sync_reset_description">Reset timing to 0 ms</string>
+    <string name="take_noise">Noise reduction · %1$s ▾</string>
+    <string name="subdivisions">Subdivisions ×%1$d\u00a0▾</string>
+    <string name="beat_offset">Offset %1$d\u202fms</string>
 </resources>

@@ -27,7 +27,7 @@ final class Backup {
         if(!d.app.getSharedPreferences("libraries",0).edit().putString("active",id).commit()){
             d.toast("Could not switch libraries.");return;
         }
-        d.app.engine.external=null;
+        d.engine.selectedInput=MicInput.load(d.engine.audio,d.app.store("desk"));
         d.recreate();
     }
     static void libraries(Desk d){
@@ -92,16 +92,18 @@ final class Backup {
             case "tempo","bpm" -> value instanceof Integer n&&n>=30&&n<=260;
             case "voice" -> value instanceof Integer n&&n>=0&&n<Signal.VOICES.length;
             case "beats" -> value instanceof Integer n&&n>=1&&n<=12;
-            case "division" -> value instanceof Integer n&&n>=1&&n<=4;
+            case "division" -> value instanceof Integer n&&n>=1&&n<=Signal.DIVISIONS.length;
             case "volume" -> value instanceof Integer n&&n>=0&&n<=100;
             case "tolerance" -> value instanceof Integer n&&n>=1&&n<=10;
-            case "gap" -> value instanceof Integer n&&n>=0&&n<=4;
+            case "countIn","gap" -> value instanceof Integer n&&n>=0&&n<=4;
+            case "takeNoise" -> value instanceof Integer n&&n>=0&&n<RoomNoise.LEVELS.length;
             case "reference" -> value instanceof Integer n&&n>=420&&n<=460;
             case "project","mixCount" -> value instanceof Integer n&&n>0&&n<=100000;
             case "mask","anchor","preset" -> value instanceof Integer;
-            case "strobe","enabled","repeat","phoneMic","askedNotice","stringView","studioLook","navLabels" -> value instanceof Boolean;
+            case "tunerAutoStart","strobe","enabled","repeat","phoneMic","askedNotice","stringView","studioLook","navLabels" -> value instanceof Boolean;
+            case "phoneMicChoice" -> value instanceof String s&&s.matches("(|screen|back|mic-[0-9a-f]{1,8})");
             case "navPins","sessions","tunings" -> value instanceof String;
-            default -> key.startsWith("overdub.")?value instanceof Integer:
+            default -> key.startsWith("takeLabel:")?value instanceof String:key.startsWith("overdub.")?value instanceof Integer:
                 !key.matches("mix[0-9]+")||value instanceof String;
         };
         if(!valid)throw new IOException("Invalid setting in backup.");
@@ -113,7 +115,7 @@ final class Backup {
             String key=keys.next();Object value=values.get(key);
             if(name.equals("desk")){
                 validate(key,value);
-                if(key.startsWith("pending")||key.equals("recovered"))continue;
+                if(key.startsWith("pending")||key.equals("recovered")||key.equals("tunerMicDenied"))continue;
                 if(key.matches("mix[0-9]+")){
                     JSONArray rows=new JSONArray(values.getString(key));
                     for(int i=0;i<rows.length();i++){

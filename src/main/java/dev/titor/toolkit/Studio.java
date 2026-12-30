@@ -67,25 +67,32 @@ final class Studio {
     int exportProject;
     int project;
     private LinearLayout inline;
-    private boolean expanded;
+    private boolean expanded,showInputs,multipleMixes;
+    private String instrument;
+    private int filterProject;
+    private final List<Runnable> layerStyles=new ArrayList<>();
+    private final Set<Timeline.Take> analyzing=new HashSet<>();
+    private final Map<Integer,Boolean> audioPresent=new HashMap<>();
     boolean expanded(){return expanded;}
     private final List<Wave> waves=new ArrayList<>();
     boolean visible(){return d.tab==2||inline!=null;}
     void detach(){
-        flush();waves.clear();inline=null;expanded=false;
+        flush();waves.clear();layerStyles.clear();inline=null;expanded=showInputs=false;
         record=play=undo=redo=null;counter=lastCounter=clock=null;
         meter=null;scrub=null;seek=null;click=null;
     }
-    void attach(LinearLayout host,int id){
+    void attach(LinearLayout host,int id,boolean multiple){
         inline=host;
+        multipleMixes=multiple;showInputs=false;
         if(d.app.playingInSong&&d.app.project==id)expanded=d.app.songMixerExpanded;
         if(project!=id){flush();project=id;load();expanded=false;}
         redraw();
     }
     void redraw(){
+        layerStyles.clear();
         if(inline==null){
             if(d.tab==2){
-                if(d.engine.mode==PLAY){
+                if(d.engine.mode==PLAY||d.engine.mode==IDLE){
                     // Rebuild just the mixer inside its existing scroll view.
                     waves.clear();d.book.resetButtons();d.body.removeAllViews();draw();
                 }else d.show(2);
@@ -93,30 +100,53 @@ final class Studio {
             return;
         }
         waves.clear();d.book.resetButtons();inline.removeAllViews();
-        LinearLayout panel=d.card(inline);d.pad(panel,10,5);
-        counter=d.text("",14,d.MUTED,false);
+        LinearLayout panel=d.card(inline);d.pad(panel,8,4);
+        counter=d.text("",12,d.MUTED,false);counter.setSingleLine();
         LinearLayout summary=d.row();
-        Button mixButton=d.button("Mix "+project+"  ▾",d.TILE,()->d.book.chooseMix(inline));
-        if(d.modern)d.pad(mixButton,12,2);
-        summary.addView(mixButton);
-        d.gap(summary,6);
+        if(multipleMixes){
+            summary.addView(compact(d.button("Mix "+project+" ▾",d.PANEL,()->d.book.chooseMix(inline))));
+        }else{
+            TextView mixName=d.text("Mix "+project,14,d.TEXT,true);
+            d.pad(mixName,6,0);summary.addView(mixName);
+        }
         d.expand(summary,counter);
-        Button toggle=d.button(expanded?"Hide mixer":"Mixer",d.TILE,()->{
+        bindClick();
+        LinearLayout setup=d.column();
+        inputs(setup);
+        setup.setVisibility(showInputs?View.VISIBLE:View.GONE);
+        Button mic=compact(d.button("",d.PANEL,()->{}));
+        mic.setText(showInputs?R.string.mic_expanded:R.string.mic_collapsed);
+        mic.setOnClickListener(v->{
+            showInputs=!showInputs;
+            setup.setVisibility(showInputs?View.VISIBLE:View.GONE);
+            mic.setText(showInputs?R.string.mic_expanded:R.string.mic_collapsed);
+        });
+        click.indicator(mic);
+        Button toggle=compact(d.button(expanded?"Mixer ▴":"Mixer ▾",d.PANEL,()->{
             expanded=!expanded;
             if(d.app.playingInSong)d.app.songMixerExpanded=expanded;
             redraw();
-        });
-        summary.addView(compact(toggle));if(d.modern)d.pad(toggle,12,2);panel.addView(summary);
-        bindClick();
+        }));
+        toggle.setTextColor(expanded?d.BRASS:d.TEXT);
+        toggle.setContentDescription(expanded?"Hide mixer":"Show mixer");
+        if(stackControls()||(multipleMixes&&d.narrowLabels())){
+            panel.addView(summary);
+            summary=d.row();
+            d.expand(summary,mic);d.expand(summary,toggle);
+        }else{
+            summary.addView(mic);summary.addView(toggle);
+        }
+        panel.addView(summary);panel.addView(setup);
         transport(panel);
-        if(expanded){
-            inputs(panel);
-            LinearLayout actions=d.row();
-            takeActions(actions);
-            d.add(panel,actions,6);
-            for(int i=0;i<tracks.size();i++)layer(inline,i,tracks.get(i));
-        }else d.inputButton=null;
+        if(expanded)layers(inline);
         d.book.refreshButtons();refresh();updateTransport();
+    }
+    void mixOptions(LinkedHashMap<String,Runnable> options){
+        flush();
+        if(!tracks.isEmpty()&&d.engine.mode!=RECORD)options.put("Share mix",transfer::menu);
+        if(d.engine.mode!=IDLE)return;
+        if(history().available(false))options.put("Undo mix edit",()->step(false));
+        if(history().available(true))options.put("Redo mix edit",()->step(true));
     }
     Studio(Desk owner){
         d=owner;transfer=new MixTransfer(d);folder=d.app.takesFolder();
@@ -135,30 +165,64 @@ final class Studio {
     }
     void flush(){if(dirty)save();}
     void load(){
+        audioPresent.clear();
         tracks.clear();
         tracks.addAll(readMix(project));
     }
+    boolean hasAudio(int id){
+        if(id<=0||id>d.prefs.getInt("mixCount",1)||!d.prefs.contains("mix"+id))return false;
+        if(id==project)return !tracks.isEmpty();
+        return audioPresent.computeIfAbsent(id,key->!readMix(key).isEmpty());
+    }
+    void audioChanged(int id){
+        audioPresent.remove(id);
+        d.book.refreshWriting();
+    }
     List<Timeline.Take> readMix(int id){
         List<Timeline.Take> result=new ArrayList<>();
+        BitSet legacySolos=new BitSet();
         try{
             JSONArray list=new JSONArray(d.prefs.getString("mix"+id,"[]"));
             for(int i=0;i<list.length();i++){
                 JSONArray row=list.getJSONArray(i);
                 File f=new File(folder,row.getString(0));
-                if(!f.isFile())continue;
+                if(!f.isFile()||f.length()<2)continue;
                 Timeline.Take take=new Timeline.Take(f);take.offset=row.getInt(1);
                 take.gain=row.getInt(2);take.muted=row.getBoolean(3);take.pan=max(-100,min(100,row.optInt(4,0)));
                 take.overdub=row.optBoolean(5,false);
                 take.measured=row.optInt(6,OverdubTiming.UNKNOWN);
                 take.timingPair=row.optString(7,"");
+                take.name=LayerTags.clean(row.optString(8,""),LayerTags.NAME_LIMIT);
+                take.instrument=LayerTags.clean(row.optString(9,""),LayerTags.INSTRUMENT_LIMIT);
+                if(row.optBoolean(10,false))legacySolos.set(result.size());
+                take.solo=row.optBoolean(12,false);
+                take.noise=max(0,min(RoomNoise.LEVELS.length-1,row.optInt(11,0)));
                 result.add(take);
             }
         }catch(JSONException ex){d.toast("Open saved takes to recover individual files.");}
+        Timeline.restoreLegacySolos(result,legacySolos);
         return result;
     }
     static JSONArray encode(Timeline.Take t){
+        // Keep the old solo mask (index 10) empty so older readers respect each mute.
         return new JSONArray().put(t.file.getName()).put(t.offset).put(t.gain).put(t.muted).put(t.pan)
-            .put(t.overdub).put(t.measured).put(t.timingPair);
+            .put(t.overdub).put(t.measured).put(t.timingPair).put(t.name).put(t.instrument).put(false).put(t.noise).put(t.solo);
+    }
+    static void rememberLabel(SharedPreferences.Editor change,Timeline.Take t){
+        change.putString("takeLabel:"+t.file.getName(),labelValue(t));
+    }
+    private static String labelValue(Timeline.Take t){
+        return t.name.isEmpty()&&t.instrument.isEmpty()?null:new JSONArray().put(t.name).put(t.instrument).toString();
+    }
+    Timeline.Take savedTake(File file){
+        Timeline.Take t=new Timeline.Take(file);
+        String key="takeLabel:"+file.getName();
+        try{
+            JSONArray label=new JSONArray(d.prefs.getString(key,"[]"));
+            t.name=LayerTags.clean(label.optString(0,""),LayerTags.NAME_LIMIT);
+            t.instrument=LayerTags.clean(label.optString(1,""),LayerTags.INSTRUMENT_LIMIT);
+        }catch(JSONException ignored){}
+        return t;
     }
     private final Map<Integer,History> edits=new HashMap<>();
     private Button undo,redo;
@@ -168,7 +232,8 @@ final class Studio {
         boolean back=history().available(false),forward=history().available(true);
         undo.setAlpha(back?1:.36f);
         redo.setAlpha(forward?1:.36f);
-        if(d.modern){
+        if(d.modern||stackControls()){
+            undo.setEnabled(back);redo.setEnabled(forward);
             undo.setVisibility((back||forward)&&d.engine.mode==IDLE?View.VISIBLE:View.GONE);
             redo.setVisibility(undo.getVisibility());
         }
@@ -179,20 +244,34 @@ final class Studio {
         if(!history().available(forward)){d.toast(forward?"Nothing to redo":"Nothing to undo");return;}
         String restored=history().move(d.prefs.getString(key,"[]"),forward);
         d.prefs.edit().putString(key,restored).apply();
-        load();redraw();
+        load();redraw();d.book.refreshWriting();
     }
-    void save(){
+    void save(){save(null);}
+    private void save(Timeline.Take renamed){
         dirty=false;
         d.ui.removeCallbacks(commitLevels);
         JSONArray list=new JSONArray();
         for(Timeline.Take t:tracks)list.put(encode(t));
-        history().change(d.prefs.getString("mix"+project,"[]"),list.toString());
-        d.prefs.edit().putString("mix"+project,list.toString()).apply();
+        String key="mix"+project,old=d.prefs.getString(key,"[]"),next=list.toString();
+        SharedPreferences.Editor change=d.prefs.edit().putString(key,next);
+        if(renamed!=null&&!old.equals(next)){
+            String tag="takeLabel:"+renamed.file.getName();
+            String before=d.prefs.getString(tag,null),after=labelValue(renamed);
+            change.putString(tag,after);
+            history().change(old,next,forward->{
+                // Another mix can label the same original after this edit.
+                if(Objects.equals(d.prefs.getString(tag,null),forward?before:after))
+                    d.prefs.edit().putString(tag,forward?after:before).apply();
+            });
+        }else history().change(old,next);
+        change.apply();
         updateHistory();
     }
     void accept(Timeline.Take take){
+        instrument=null;
         tracks.add(take);save();
         if(visible())redraw();
+        d.book.refreshWriting();
     }
     void stop(){d.engine.stop();}
     boolean idle(){
@@ -235,16 +314,17 @@ final class Studio {
                 clock.setText(d.getString(R.string.playback_time,time(head),time(end)));
             }
         }
-        boolean active=d.engine.mode==PLAY||d.engine.mode==RECORD;
+        // Playback already has an elapsed time next to the seek bar.
+        boolean recording=d.engine.mode==RECORD;
         if(inline==null&&d.modern){
-            counter.setVisibility(d.engine.mode==RECORD?View.VISIBLE:View.GONE);
+            counter.setVisibility(recording?View.VISIBLE:View.GONE);
         }
-        long tick=active?ms/100:-1;
+        long tick=recording?ms/100:-1;
         if(counter!=lastCounter||lastTick!=tick){
             lastCounter=counter;lastTick=tick;
-            counter.setText(active?String.format(Locale.US,"%02d:%02d.%d",ms/60000,ms/1000%60,ms/100%10):(inline==null&&!d.modern?"Mix "+project+"   ·   ":"")+tracks.size()+(tracks.size()==1?" layer":" layers"));
+            counter.setText(recording?String.format(Locale.US,"%02d:%02d.%d",ms/60000,ms/1000%60,ms/100%10):(inline==null&&!d.modern?"Mix "+project+"   ·   ":"")+tracks.size()+(tracks.size()==1?" layer":" layers"));
         }
-        if(d.engine.mode==RECORD)meter.setProgress(round(d.engine.level*100));
+        if(recording)meter.setProgress(round(d.engine.level*100));
         if(d.modern&&!d.engine.paused)for(Wave wave:waves)if(wave.isShown()&&wave.getLocalVisibleRect(visibleBounds))wave.invalidate();
     }
     private final Rect visibleBounds=new Rect();
@@ -274,10 +354,13 @@ final class Studio {
                 load();d.show(2);
             });
         });
+        if(stackControls()){mix.setTextSize(13);d.pad(mix,2,2);}
         d.expand(top,d.modern?compact(mix):mix,1.2f);
+        boolean foldInputs=d.modern&&!tracks.isEmpty()&&d.engine.monitor==null;
+        boolean separateLink=foldInputs&&stackControls();
+        if(!separateLink)historyButtons(top);
         takeActions(top);
         d.body.addView(top);
-        boolean foldInputs=d.modern&&!tracks.isEmpty()&&d.engine.monitor==null;
         LinearLayout panel=foldInputs?d.column():d.card();
         d.pad(panel,10,6);
         counter=d.text("",d.modern?14:23,d.TEXT,true);
@@ -314,36 +397,57 @@ final class Studio {
                 setup.setContentDescription("Recording settings, microphone and headphone click");
                 d.expand(writing,setup,1.15f);
             }
-            d.expand(writing,link);
+            // At large font sizes a song link between two buttons has room for only a few letters.
+            if(separateLink){
+                LinearLayout song=d.row();
+                d.expand(song,link);historyButtons(song);d.body.addView(song);
+            }else d.expand(writing,link);
             Button notes=d.book.notesButton("mix:"+project,project);
-            d.pad(notes,d.narrowLabels()?5:9,2);notes.setTextSize(13);writing.addView(notes);
+            d.pad(notes,d.narrowLabels()?5:9,2);notes.setTextSize(13);
+            if(separateLink)d.expand(writing,notes);else writing.addView(notes);
         }else{
             d.expand(writing,link);d.expand(writing,d.book.notesButton("mix:"+project,project));
         }
         d.add(d.modern?d.body:panel,writing,d.modern?4:6);
         if(foldInputs)d.add(d.body,panel,4);
-        if(!d.modern||tracks.isEmpty())d.add(d.body,d.text(tracks.isEmpty()?"Record a part, then use headphones to overdub while it plays.":
-            "Tap Sync to adjust timing while playing. Drag left for earlier or right for later.",14,d.MUTED,false),14);
-        for(int i=0;i<tracks.size();i++)layer(d.body,i,tracks.get(i));
+        if(tracks.isEmpty())d.add(d.body,d.text("Record a part, then use headphones to overdub while it plays.",14,d.MUTED,false),14);
+        layers(d.body);
         d.book.refreshButtons();refresh();updateTransport();
     }
-    private void takeActions(LinearLayout top){
-        undo=d.button("↶",d.PANEL,()->step(false));
-        redo=d.button("↷",d.PANEL,()->step(true));
+    private void historyButtons(LinearLayout row){
+        undo=d.button("↶",d.modern?d.BG:d.PANEL,()->step(false));
+        redo=d.button("↷",d.modern?d.BG:d.PANEL,()->step(true));
         undo.setContentDescription("Undo mix edit");redo.setContentDescription("Redo mix edit");
         for(Button b:new Button[]{undo,redo}){
-            b.setTextSize(23);d.pad(b,0,0);b.setMinimumWidth(0);top.addView(b,d.dp(44),d.dp(48));
+            b.setTextSize(23);d.pad(b,0,0);row.addView(b,d.dp(48),d.dp(48));
+            b.setTooltipText(b.getContentDescription());
         }
         updateHistory();
-        d.expand(top,compact(d.button("+ Take",d.TILE,this::pick)));
-        d.expand(top,compact(d.button("Share",d.modern?d.BG:d.TILE,transfer::menu)));
+    }
+    private void takeActions(LinearLayout top){
+        Button take=compact(d.button("+ Take",d.modern?d.BG:d.TILE,()->pick(this::accept)));
+        Button share=compact(d.button("Share",d.modern?d.BG:d.TILE,transfer::menu));
+        if(d.modern){
+            take.setTextColor(d.BRASS);
+            d.pad(take,1,2);d.pad(share,1,2);
+        }
+        d.expand(top,take);d.expand(top,share);
     }
     void saveWave(){
         if(!idle())return;
-        if(tracks.stream().noneMatch(t->!t.muted&&t.gain>0&&t.start()+t.frames()>0)){d.toast("Add an audible layer first.");return;}
+        if(Timeline.duration(tracks,true)==0){d.toast("Add an audible layer first.");return;}
         exportProject=project;
         d.startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
             .setType("audio/wav").putExtra(Intent.EXTRA_TITLE,"Take18 Mix "+project+".wav"),41);
+    }
+    private void controlIcon(Button button,int image,String label,boolean active){
+        android.graphics.drawable.Drawable icon=d.getDrawable(image).mutate();
+        icon.setTint(active?d.BRASS:d.MUTED);
+        button.setForeground(icon);button.setForegroundGravity(Gravity.CENTER);
+        button.setContentDescription(label);button.setTooltipText(label);
+        button.setBackground(new android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(0x33ffffff),
+            active?new android.graphics.drawable.InsetDrawable(d.shape(0x20ffaf72,12),d.dp(5)):null,d.shape(d.TEXT,24)));
     }
     private void transport(LinearLayout panel){
         meter=new ProgressBar(d,null,android.R.attr.progressBarStyleHorizontal);
@@ -358,33 +462,58 @@ final class Studio {
             }else start(false);
         }));
         if(d.modern){
-            play.setBackground(d.shape(d.BRASS,12));play.setTextColor(d.BG);
+            d.styleButton(play,d.TEXT);
         }
         d.expand(transport,play);
-        CheckBox repeat=new CheckBox(d);repeat.setText(R.string.repeat_mix);repeat.setTextSize(13);
-        if(d.modern)repeat.setButtonTintList(android.content.res.ColorStateList.valueOf(d.BRASS));
+        CheckBox repeat=new CheckBox(d);repeat.setTextSize(13);
+        if(d.modern){
+            repeat.setButtonDrawable(null);d.pad(repeat,0,0);
+            controlIcon(repeat,R.drawable.loop,d.getString(R.string.repeat_mix),d.engine.repeat);
+        }else repeat.setText(R.string.repeat_mix);
         repeat.setTextColor(d.TEXT);repeat.setChecked(d.engine.repeat);repeat.setMinimumHeight(d.dp(48));
         repeat.setOnCheckedChangeListener((b,on)->{
             d.engine.repeat=on;d.prefs.edit().putBoolean("repeat",on).apply();
+            if(d.modern)controlIcon(repeat,R.drawable.loop,d.getString(R.string.repeat_mix),on);
         });
         record=d.button("",d.modern?d.TILE:d.TEXT,()->{if(d.engine.mode!=IDLE)stop();else start(true);});
-        d.expand(transport,compact(record),1.25f);transport.addView(repeat);d.add(panel,transport,4);
+        d.expand(transport,compact(record),1.15f);
+        if(d.modern)transport.addView(repeat,d.dp(48),d.dp(48));else transport.addView(repeat);
+        d.add(panel,transport,inline==null?4:0);
         if(panel!=d.mixDock)seekControls(panel);
     }
     private void inputs(LinearLayout panel){
         LinearLayout row=d.row();
         click.controls(row);
-        d.expand(row,compact(d.inputPicker()),1.12f);
+        Button mic=compact(d.inputPicker());
+        if(!stackControls())d.expand(row,mic,1.12f);
         panel.addView(row);
+        if(stackControls())panel.addView(mic);
     }
-    private void pick(){
+    void pick(java.util.function.Consumer<Timeline.Take> add){
         if(!idle())return;
         File[] files=folder.listFiles(f->f.getName().endsWith(".pcm")&&f.length()>0);
         if(files==null||files.length==0){d.toast("No saved takes yet.");return;}
         Arrays.sort(files,Comparator.comparingLong(File::lastModified).reversed());
-        String[] names=new String[files.length];
-        for(int i=0;i<names.length;i++)names[i]=android.text.format.DateFormat.format("MMM d, HH:mm:ss",files[i].lastModified())+"  ·  "+files[i].length()/96000+" s";
-        d.choose("Saved takes",names,i->accept(new Timeline.Take(files[i])));
+        List<Timeline.Take> saved=new ArrayList<>();
+        for(File f:files)saved.add(savedTake(f));
+        pickSaved(saved,null,add);
+    }
+    private void pickSaved(List<Timeline.Take> saved,String filter,java.util.function.Consumer<Timeline.Take> add){
+        List<String> groups=LayerTags.instruments(saved);
+        List<Timeline.Take> visible=new ArrayList<>();
+        List<String> names=new ArrayList<>();
+        boolean options=groups.size()>1;
+        if(options)names.add(LayerTags.caption(filter)+"  ▾");
+        for(Timeline.Take t:saved)if(LayerTags.matches(t,filter)){
+            visible.add(t);
+            String label=LayerTags.description(t);
+            String time=android.text.format.DateFormat.format("MMM d, HH:mm:ss",t.file.lastModified()).toString();
+            names.add((label.isEmpty()?"":label+"\n")+time+String.format(Locale.ROOT,"  ·  %.1f s",t.frames()/48000.0));
+        }
+        d.choose("Saved takes",names.toArray(new String[0]),i->{
+            if(options&&i==0){chooseFilter(groups,choice->pickSaved(saved,choice,add));return;}
+            if(idle())add.accept(visible.get(options?i-1:i));
+        });
     }
     // Keep a 48 dp hit target while reducing the visual weight of mixer buttons.
     private Button compact(Button b){
@@ -396,6 +525,10 @@ final class Studio {
     private boolean roomForStrip(){
         android.content.res.Configuration config=d.getResources().getConfiguration();
         return config.screenWidthDp>=360&&config.fontScale<=1.1f;
+    }
+    private boolean stackControls(){
+        android.content.res.Configuration config=d.getResources().getConfiguration();
+        return config.screenWidthDp<250*config.fontScale;
     }
     private String panLabel(int pan){
         return pan==0?"Center":(pan<0?"L ":"R ")+abs(pan)+"%";
@@ -412,10 +545,12 @@ final class Studio {
             t.removed=true;
             d.app.layers.remove(t);
         }
-        tracks.remove(t);save();
-        if(d.engine.mode==PLAY&&tracks.stream().noneMatch(layer->!layer.muted&&layer.start()+layer.frames()>0))
+        tracks.remove(t);
+        if(t.solo)Timeline.unmuteAll(tracks);
+        save();
+        if(d.engine.mode==PLAY&&Timeline.duration(tracks,false)==0)
             stop();
-        redraw();
+        redraw();d.book.refreshWriting();
     }
     private void enterOffset(Wave wave){
         EditText input=d.field("Time in milliseconds",true);
@@ -444,81 +579,271 @@ final class Studio {
         });
         dialog.show();
     }
+    private void chooseFilter(List<String> groups,java.util.function.Consumer<String> done){
+        String[] names=new String[groups.size()+1];
+        names[0]=LayerTags.caption(null);
+        for(int i=0;i<groups.size();i++)names[i+1]=LayerTags.caption(groups.get(i));
+        d.choose("Show instruments",names,i->done.accept(i==0?null:groups.get(i-1)));
+    }
+    private void refreshLayerStyles(){
+        for(Runnable update:layerStyles)update.run();
+    }
+    private void layers(LinearLayout host){
+        if(filterProject!=project){filterProject=project;instrument=null;}
+        if(tracks.isEmpty()){instrument=null;return;}
+        List<String> groups=LayerTags.instruments(tracks);
+        if(instrument!=null&&groups.stream().noneMatch(instrument::equalsIgnoreCase))instrument=null;
+        boolean tagged=groups.size()>1||!groups.get(0).isEmpty();
+        LinearLayout row=d.row();
+        Button filter=compact(d.button(tagged?LayerTags.caption(instrument)+"  ▾":"Tag instruments…",d.BG,()->{
+            if(tagged){
+                chooseFilter(groups,choice->{instrument=choice;redraw();});
+            }else if(tracks.size()==1)details(tracks.get(0),0);
+            else{
+                String[] names=new String[tracks.size()];
+                for(int i=0;i<names.length;i++)names[i]=tracks.get(i).label(i);
+                d.choose("Choose a layer",names,i->details(tracks.get(i),i));
+            }
+        }));
+        filter.setTextColor(instrument==null?d.MUTED:d.BRASS);
+        filter.setSingleLine();filter.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        filter.setGravity(Gravity.START|Gravity.CENTER_VERTICAL);
+        d.expand(row,filter);
+        Button clear=compact(d.button(d.getString(R.string.unmute_all),d.BG,()->{
+            if(tracks.isEmpty()||!canEditLayer(tracks.get(0)))return;
+            flush();Timeline.unmuteAll(tracks);save();refreshLayerStyles();
+        }));
+        clear.setTextColor(d.BRASS);row.addView(clear);
+        layerStyles.add(()->clear.setVisibility(tracks.stream().anyMatch(t->t.muted||t.solo)?View.VISIBLE:View.GONE));
+        host.addView(row);
+        for(int i=0;i<tracks.size();i++){
+            Timeline.Take t=tracks.get(i);
+            if(LayerTags.matches(t,instrument))layer(host,i,t);
+        }
+        refreshLayerStyles();
+    }
+    private void details(Timeline.Take t,int index){
+        if(!canEditLayer(t))return;
+        LinearLayout form=d.column();d.pad(form,20,6);
+        EditText name=d.field("Track name",false),tag=d.field("Instrument",false);
+        name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(LayerTags.NAME_LIMIT)});
+        tag.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(LayerTags.INSTRUMENT_LIMIT)});
+        name.setText(t.name);tag.setText(t.instrument);
+        name.setContentDescription("Track name");tag.setContentDescription("Instrument");
+        form.addView(name);
+        LinearLayout row=d.row();d.expand(row,tag);
+        Button list=d.button("▾",d.TILE,()->{
+            Set<String> choices=new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+            choices.addAll(Arrays.asList("Guitar","Bass","Piano","Drums","Vocals","Keys","Percussion","Strings"));
+            choices.addAll(LayerTags.instruments(tracks));choices.remove("");
+            List<String> tags=new ArrayList<>(choices);
+            tags.add(0,"Untagged");
+            d.choose("Instrument",tags.toArray(new String[0]),i->tag.setText(i==0?"":tags.get(i)));
+        });
+        list.setContentDescription("Choose instrument");row.addView(list,d.dp(48),d.dp(48));
+        d.add(form,row,8);
+        new AlertDialog.Builder(d).setTitle("Layer "+(index+1)).setView(form)
+            .setNegativeButton("Cancel",null).setPositiveButton("Save",(a,b)->{
+                if(!canEditLayer(t))return;
+                flush();
+                t.name=LayerTags.clean(name.getText().toString(),LayerTags.NAME_LIMIT);
+                t.instrument=LayerTags.clean(tag.getText().toString(),LayerTags.INSTRUMENT_LIMIT);
+                if(!LayerTags.matches(t,instrument))instrument=null;
+                save(t);redraw();d.book.refreshWriting();
+            }).show();
+    }
+    private void noise(Timeline.Take t){
+        if(!canEditLayer(t))return;
+        int levels=RoomNoise.LEVELS.length;
+        String[] names=Arrays.copyOf(RoomNoise.LEVELS,levels+(tracks.size()>1?1:0));
+        names[t.noise]+="   ✓";
+        if(names.length>levels)names[levels]="Set for all "+tracks.size()+" layers…";
+        d.choose("Noise reduction · playback and export",names,level->{
+            if(level==levels){
+                List<Timeline.Take> all=new ArrayList<>(tracks);
+                d.choose("Noise reduction · all layers",RoomNoise.LEVELS,i->setNoise(all,i));
+            }else setNoise(Collections.singletonList(t),level);
+        });
+    }
+    private void setNoise(List<Timeline.Take> selected,int level){
+        List<Timeline.Take> changes=new ArrayList<>();
+        for(Timeline.Take t:selected){
+            if(!canEditLayer(t))return;
+            if(analyzing.contains(t)){d.toast("Still checking the recording.");return;}
+            if(t.noise!=level)changes.add(t);
+        }
+        if(changes.isEmpty())return;
+        Runnable apply=()->{
+            flush();
+            for(Timeline.Take t:changes)t.noise=level;
+            save();redraw();
+        };
+        if(level==0){apply.run();return;}
+        // Profile each recording separately. One edit restores the whole mix.
+        analyzing.addAll(changes);
+        CompletableFuture.runAsync(()->{
+            try{for(Timeline.Take t:changes)t.profile();}
+            catch(IOException e){throw new CompletionException(e);}
+        }).whenComplete((unused,error)->d.ui.post(()->{
+            analyzing.removeAll(changes);
+            if(d.isDestroyed()||d.isFinishing()||d.app.desk!=d)return;
+            for(Timeline.Take t:changes)if(!canEditLayer(t))return;
+            if(error!=null){d.toast("Could not read the recording.");return;}
+            apply.run();
+        }));
+    }
+    private void styleMute(Button mute,int index,boolean muted){
+        if(d.modern){
+            controlIcon(mute,muted?R.drawable.speaker_off:R.drawable.speaker_on,
+                (muted?"Unmute layer ":"Mute layer ")+(index+1),muted);
+        }else{
+            mute.setText(muted?"Unmute":"Mute");
+            d.styleButton(mute,muted?d.BRASS:d.TILE);compact(mute);
+        }
+    }
     private void layer(LinearLayout host,int i,Timeline.Take t){
         LinearLayout panel=d.card(host),title=d.row();d.pad(panel,9,3);
-        d.expand(title,d.text("Layer "+(i+1)+"  ·  "+String.format(Locale.US,"%.1f s",t.frames()/48000.0),15,d.TEXT,true));
+        boolean levelsTogether=d.modern&&roomForStrip();
+        boolean strip=levelsTogether&&t.name.isEmpty()&&t.instrument.isEmpty()&&t.noise==0;
+        String layerName=t.label(i),length=String.format(Locale.US,"%.1f s",t.frames()/48000.0);
+        TextView amount=d.text("",14,d.TEXT,true);
+        Wave wave=new Wave(t,amount);waves.add(wave);
+        LinearLayout preview=d.row();
+        Button sync=compact(d.button("Sync",d.modern?d.PANEL:d.TILE,()->{}));
+        LinearLayout label=d.column();
+        TextView name=d.text(layerName,14,d.TEXT,true);
+        String description=(t.noise>0?"NR · ":"")+(t.instrument.isEmpty()?"":t.instrument+" · ")+length;
+        TextView meta=d.text(description,12,d.MUTED,false);
+        for(TextView text:new TextView[]{name,meta}){
+            text.setSingleLine();text.setEllipsize(android.text.TextUtils.TruncateAt.END);label.addView(text);
+        }
+        label.setGravity(Gravity.CENTER_VERTICAL);label.setMinimumHeight(d.dp(48));
+        label.setContentDescription("Rename "+layerName+" or set instrument, "+description);
+        label.setOnClickListener(v->details(t,i));label.setFocusable(true);
+        if(strip){
+            title.addView(label,d.dp(60),WRAP);d.gap(title,4);
+            d.expand(title,preview);
+            preview.addView(wave,MATCH,d.dp(48));
+            sync.setText(d.getString(R.string.sync_amount,t.offset));sync.setTextSize(12);
+            sync.setTextColor(d.BRASS);d.pad(sync,2,0);
+            title.addView(sync,d.dp(60),d.dp(48));
+        }else d.expand(title,label);
         Button notes=compact(d.book.notesButton(t.file.getName(),project));
-        if(!d.modern){title.addView(notes);d.gap(title,4);}
-        Button mute=compact(d.button(t.muted?"Unmute":"Mute",t.muted?d.BRASS:d.TILE,()->{}));
-        title.addView(mute);
-        d.gap(title,6);
+        ToggleButton solo=new ToggleButton(d);
+        solo.setTextOn("Solo");solo.setTextOff("Solo");solo.setAllCaps(false);
+        solo.setTextSize(13);d.pad(solo,0,0);solo.setStateListAnimator(null);
+        title.addView(solo,d.dp(48),d.dp(48));
+        Button mute=d.button("",d.TILE,()->{});
+        if(d.modern)title.addView(mute,d.dp(48),d.dp(48));
+        else{d.gap(title,4);title.addView(mute);}
         Button remove=d.button("−",d.TILE,()->{if(canEditLayer(t))new AlertDialog.Builder(d).setTitle("Remove layer "+(i+1)+" from mix?")
-            .setMessage("The original stays under + Take.").setPositiveButton("Remove",(a,b)->removeLayer(t))
+            .setMessage(inline==null?"The original stays under + Take.":"The original stays in Saved takes.").setPositiveButton("Remove",(a,b)->removeLayer(t))
             .setNegativeButton("Cancel",null).show();});
         remove.setContentDescription("Remove layer "+(i+1));
-        if(d.modern){
-            Button more=d.button("•••",d.PANEL,()->d.choose("Layer "+(i+1),
-                new String[]{notes.getText().toString(),"Remove from mix"},which->{
-                    if(which==0)notes.performClick();else remove.performClick();
-                }));
-            more.setContentDescription("Layer "+(i+1)+" notes and removal");
-            title.addView(more,d.dp(48),d.dp(48));
-        }else title.addView(compact(remove));
+        ImageButton more=d.iconAction(R.drawable.more,layerName+" options",()->d.choose(layerName,
+            new String[]{"Rename / instrument","Noise reduction · "+RoomNoise.LEVELS[t.noise],
+                notes.getText().toString(),"Remove from mix"},which->{
+                if(which==0)details(t,i);
+                else if(which==1)noise(t);
+                else if(which==2)notes.performClick();
+                else remove.performClick();
+            }));
+        title.addView(more,d.dp(48),d.dp(48));
         panel.addView(title);
-        TextView amount=d.text("",14,d.TEXT,true);
-        Wave wave=new Wave(t,amount);
-        waves.add(wave);
+        layerStyles.add(()->{
+            solo.setChecked(t.solo);
+            String action=t.solo?d.getString(R.string.unmute_all):"Solo "+layerName;
+            solo.setContentDescription(action);solo.setTooltipText(action);
+            d.styleButton(solo,t.solo?d.TEXT:d.TILE);
+            styleMute(mute,i,t.muted);
+            name.setTextColor(t.included()?d.TEXT:d.MUTED);
+            wave.invalidate();
+        });
+        solo.setOnClickListener(v->{
+            if(!canEditLayer(t)){solo.setChecked(t.solo);return;}
+            flush();Timeline.toggleSolo(tracks,t);save();refreshLayerStyles();
+        });
         mute.setOnClickListener(v->{
             if(!canEditLayer(t))return;
-            flush();
-            t.muted=!t.muted;
-            save();
-            mute.setText(t.muted?"Unmute":"Mute");
-            d.styleButton(mute,t.muted?d.BRASS:d.TILE);
-            compact(mute);
-            wave.invalidate();
+            flush();t.muted=!t.muted;save();refreshLayerStyles();
         });
         if(d.modern){amount.setTextColor(d.BRASS);amount.setTypeface(Typeface.MONOSPACE);amount.setTextSize(12);}
         LinearLayout timing=d.row(),nudges=d.row(),options=d.row();
-        Button sync=compact(d.button("Sync",d.TILE,()->{}));
         sync.setOnClickListener(v->{
             wave.editing=!wave.editing;
-            sync.setText(wave.editing?"Done":"Sync");
-            sync.setTextColor(wave.editing?d.BRASS:d.TEXT);
+            if(strip){
+                // Use the entire row when timing a layer; a wave in the header is read-only.
+                if(wave.editing){
+                    preview.removeView(wave);
+                    timing.addView(wave,0,new LinearLayout.LayoutParams(0,d.dp(48),1));
+                    sync.setText(R.string.sync_done);
+                }else{
+                    timing.removeView(wave);
+                    preview.addView(wave,MATCH,d.dp(48));
+                    sync.setText(d.getString(R.string.sync_amount,t.offset));
+                }
+                timing.setVisibility(wave.editing?View.VISIBLE:View.GONE);
+            }else{
+                sync.setText(wave.editing?R.string.sync_done:R.string.sync_edit);
+                sync.setTextColor(wave.editing?d.BRASS:d.TEXT);
+            }
+            if(d.modern){
+                int underline=Paint.UNDERLINE_TEXT_FLAG;
+                amount.setPaintFlags(wave.editing?amount.getPaintFlags()|underline:amount.getPaintFlags()&~underline);
+                amount.setTooltipText(d.getString(wave.editing?R.string.sync_enter:R.string.sync_edit));
+            }
             nudges.setVisibility(wave.editing?View.VISIBLE:View.GONE);
             options.setVisibility(nudges.getVisibility());
             wave.setContentDescription(wave.editing?"Drag horizontally to adjust timing":"Waveform");
             wave.invalidate();
         });
-        timing.addView(sync);
-        timing.addView(wave,new LinearLayout.LayoutParams(0,d.dp(48),1));
+        if(strip)timing.setVisibility(View.GONE);
+        else{
+            timing.addView(sync);
+            timing.addView(wave,new LinearLayout.LayoutParams(0,d.dp(48),1));
+        }
         amount.setGravity(Gravity.CENTER);amount.setMinimumHeight(d.dp(48));
         amount.setOnClickListener(v->{if(wave.editing)enterOffset(wave);else sync.performClick();});
-        timing.addView(amount,d.dp(78),WRAP);
+        // Keep the drag area fixed as the value changes sign or gains digits.
+        int valueWidth=max(d.dp(78),(int)ceil(amount.getPaint().measureText(d.getString(R.string.milliseconds,-60000))));
+        timing.addView(amount,valueWidth,WRAP);
         panel.addView(timing);nudges.setVisibility(View.GONE);
+        if(d.modern)nudges.setBackground(new android.graphics.drawable.InsetDrawable(d.shape(d.TILE,12),0,d.dp(3),0,d.dp(3)));
         for(int delta:new int[]{-10,-1,0,1,10}){
+            String nudge=delta==0?d.getString(R.string.sync_reset):(delta>0?"+":"")+delta;
+            Button step=compact(d.button(nudge,d.TILE,()->wave.shift(delta==0?0:t.offset+delta)));
+            d.pad(step,1,0);
             if(delta==0){
-                d.expand(nudges,compact(d.button("Reset 0 ms",d.TILE,()->wave.shift(0))),1.8f);
-            }else d.expand(nudges,compact(d.button((delta>0?"+":"")+delta,d.TILE,()->wave.shift(t.offset+delta))));
+                step.setContentDescription(d.getString(R.string.sync_reset_description));
+                step.setTooltipText(step.getContentDescription());
+            }
+            d.expand(nudges,step,delta==0?1.35f:1f);
         }
         panel.addView(nudges);
-        d.expand(options,compact(d.button("Set ms",d.TILE,()->enterOffset(wave))));
+        // The underlined time itself opens the number pad in the compact layout.
+        if(!d.modern)d.expand(options,compact(d.button("Set ms",d.TILE,()->enterOffset(wave))));
+        int optionFill=d.modern?d.PANEL:d.TILE;
         if(t.measured!=OverdubTiming.UNKNOWN){
-            d.expand(options,compact(d.button("Auto "+t.measured+" ms",d.TILE,()->wave.shift(t.measured))),1.45f);
+            d.expand(options,compact(d.button("Auto "+t.measured+" ms",optionFill,()->wave.shift(t.measured))),1.45f);
         }
         if(!t.timingPair.isEmpty()){
-            d.expand(options,compact(d.button("Remember sync",d.TILE,()->rememberTiming(t))),1.8f);
+            d.expand(options,compact(d.button("Remember sync",optionFill,()->rememberTiming(t))),1.8f);
         }
-        panel.addView(options);options.setVisibility(View.GONE);
-        LinearLayout volume=d.row();TextView value=d.text(t.gain+"%",14,d.MUTED,false);
-        volume.addView(d.text("Vol",13,d.MUTED,false),d.dp(42),WRAP);
-        SeekBar slider=d.slider("Layer volume",125,t.gain,v->{t.gain=v;value.setText(d.getString(R.string.percent,v));levelsChanged();});
+        if(options.getChildCount()>0)panel.addView(options);
+        options.setVisibility(View.GONE);
+        LinearLayout volume=d.row(),pan=d.row();
+        int labelWidth=d.dp(levelsTogether?28:42);
+        volume.addView(d.text("Vol",levelsTogether?12:13,d.MUTED,false),labelWidth,WRAP);
+        pan.addView(d.text("Pan",levelsTogether?12:13,d.MUTED,false),labelWidth,WRAP);
+        TextView value=d.text(t.gain+"%",levelsTogether?12:14,d.MUTED,false);
+        SeekBar slider=d.slider(layerName+" volume",125,t.gain,v->{t.gain=v;value.setText(d.getString(R.string.percent,v));levelsChanged();});
         d.expand(volume,slider);
-        value.setGravity(Gravity.CENTER);volume.addView(value,d.dp(64),WRAP);
-        if(!d.modern)panel.addView(volume);
-        LinearLayout pan=d.row();pan.addView(d.text("Pan",13,d.MUTED,false),d.dp(42),WRAP);
-        Button center=compact(d.button(panLabel(t.pan),d.TILE,()->{}));
-        SeekBar balance=d.slider("Layer "+(i+1)+" pan, left to right",200,t.pan+100,v->{
+        Button center=compact(d.button(panLabel(t.pan),d.modern?d.PANEL:d.TILE,()->{}));
+        if(levelsTogether)center.setTextSize(12);
+        d.pad(center,0,0);
+        int side=max(d.dp(64),(int)ceil(max(center.getPaint().measureText(panLabel(100)),center.getPaint().measureText(panLabel(0)))));
+        value.setGravity(Gravity.CENTER);volume.addView(value,levelsTogether?d.dp(36):side,WRAP);
+        SeekBar balance=d.slider(layerName+" pan, left to right",200,t.pan+100,v->{
             t.pan=v-100;center.setText(panLabel(t.pan));levelsChanged();
         });
         center.setOnClickListener(v->{t.pan=0;balance.setProgress(100);center.setText(panLabel(0));save();});
@@ -539,23 +864,14 @@ final class Studio {
             });
 
         }
-        d.expand(pan,balance);pan.addView(center,d.dp(64),WRAP);
-        if(d.modern&&roomForStrip()){
+        d.expand(pan,balance);pan.addView(center,levelsTogether?d.dp(49):side,WRAP);
+        if(levelsTogether){
             slider.setPadding(d.dp(9),0,d.dp(9),0);balance.setPadding(d.dp(9),0,d.dp(9),0);
-            LinearLayout strip=d.row();
-            volume.removeView(value);
-            volume.removeView(slider);
-            pan.removeView(balance);pan.removeView(center);
-            ((TextView)volume.getChildAt(0)).setTextSize(12);
-            volume.getChildAt(0).getLayoutParams().width=d.dp(28);
-            pan.getChildAt(0).getLayoutParams().width=d.dp(28);
-            value.setTextSize(12);center.setTextSize(12);d.pad(center,0,0);
-            d.expand(volume,slider);volume.addView(value,d.dp(36),WRAP);
-            d.expand(pan,balance);pan.addView(center,d.dp(49),WRAP);
-            d.expand(strip,volume);d.gap(strip,6);d.expand(strip,pan,1.16f);
-            panel.addView(strip);
+            LinearLayout levels=d.row();
+            d.expand(levels,volume);d.gap(levels,6);d.expand(levels,pan,1.16f);
+            panel.addView(levels);
         }else{
-            if(d.modern)panel.addView(volume);
+            panel.addView(volume);
             panel.addView(pan);
         }
     }
@@ -639,7 +955,7 @@ final class Studio {
                 paint.setStrokeCap(Paint.Cap.ROUND);paint.setStrokeWidth(w*1.25f);
                 for(int i=0;i<values.length;i+=2){
                     float x=(i+1)*w+shift;
-                    paint.setColor(t.muted?d.LINE:x<point||editing?d.BRASS:d.MUTED);
+                    paint.setColor(!t.included()?d.LINE:x<point||editing?d.BRASS:d.MUTED);
                     float y=max(1f,(float)sqrt(max(values[i],values[i+1]))*h*.9f);
                     c.drawLine(x,h-y,x,h+y,paint);
                 }
@@ -648,7 +964,7 @@ final class Studio {
                 }
                 return;
             }
-            paint.setStrokeWidth(w*.7f);paint.setStrokeCap(Paint.Cap.ROUND);paint.setColor(t.muted?d.LINE:editing?d.BRASS:d.MUTED);
+            paint.setStrokeWidth(w*.7f);paint.setStrokeCap(Paint.Cap.ROUND);paint.setColor(!t.included()?d.LINE:editing?d.BRASS:d.MUTED);
             float shift=getWidth()*.35f*(float)tanh(t.offset/400.0);
             for(int i=0;i<values.length;i++){
                 float x=(i+.5f)*w+shift;

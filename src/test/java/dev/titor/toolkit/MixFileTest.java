@@ -3,6 +3,9 @@ package dev.titor.toolkit;
 import java.io.*;
 import java.util.*;
 import java.nio.file.Files;
+import java.nio.charset.StandardCharsets;
+import java.util.zip.GZIPOutputStream;
+import java.util.zip.GZIPInputStream;
 import org.junit.*;
 import org.junit.rules.TemporaryFolder;
 import static org.junit.Assert.*;
@@ -20,8 +23,8 @@ public class MixFileTest {
         t.timingPair="private device";t.measured=-72;
         Timeline.Take u=new Timeline.Take(b);u.offset=120;u.pan=80;u.muted=true;
         m.add(t);m.add(u);m.add(new Timeline.Take(a));
-        m.notes.add(new MixFile.Note("Lyrics","verse one",1,-1));
-        m.notes.add(new MixFile.Note("Riff","5h7",3,1));
+        m.notes.add(new MixFile.Note("Lyrics","verse one",NoteKind.LYRICS,-1));
+        m.notes.add(new MixFile.Note("Riff","5h7",NoteKind.CHORDS_TAB,1));
         return m;
     }
     private byte[] pack(MixFile mix)throws IOException{
@@ -30,6 +33,74 @@ public class MixFileTest {
     }
     private MixFile read(byte[] data,File folder)throws IOException{
         return MixFile.read(new ByteArrayInputStream(data),folder,Long.MAX_VALUE);
+    }
+    private long version(byte[] packed)throws IOException{
+        try(DataInputStream data=new DataInputStream(new GZIPInputStream(new ByteArrayInputStream(packed)))){
+            return data.readLong();
+        }
+    }
+    @Test public void metadataAndRawTakesSurviveSharingAndSimpleMixesStayCompatible()throws Exception{
+        MixFile m=project();
+        assertEquals(0x4d544d4958000001L,version(pack(m)));
+        m.division=8;
+        assertEquals(0x4d544d4958000002L,version(pack(m)));
+        assertEquals(8,read(pack(m),temp.newFolder()).division);
+        m.division=1;
+        Timeline.Take t=m.layers.get(0);
+        t.name="Bridge · stânga";t.instrument="Guitar";t.noise=2;
+        Timeline.toggleSolo(m.layers,t);
+        m.layers.get(2).name="Another layer";m.layers.get(2).instrument="Bass";
+        byte[] packed=pack(m);
+        assertEquals(0x4d544d4958000002L,version(packed));
+        MixFile imported=read(packed,temp.newFolder());
+        Timeline.Take actual=imported.layers.get(0);
+        assertEquals(t.name,actual.name);assertEquals(t.instrument,actual.instrument);
+        assertEquals(2,actual.noise);assertTrue(actual.solo);assertEquals(-75,actual.offset);
+        assertArrayEquals(Files.readAllBytes(t.file.toPath()),Files.readAllBytes(actual.file.toPath()));
+        assertEquals("Another layer",imported.layers.get(2).name);
+        assertSame(actual.file,imported.layers.get(2).file);
+        assertFalse(imported.layers.get(2).solo);assertTrue(imported.layers.get(1).muted);
+        assertEquals(2,imported.notes.size());
+    }
+    @Test public void filterDoesNotChangeTheSoloSelectionOrOrder()throws Exception{
+        MixFile m=project();
+        Timeline.Take a=m.layers.get(0),b=m.layers.get(1),c=m.layers.get(2);
+        a.instrument="Piano";b.instrument="piano";c.instrument="";
+        Timeline.toggleSolo(m.layers,a);c.muted=false;
+        assertEquals(Arrays.asList("","Piano"),LayerTags.instruments(m.layers));
+        assertTrue(LayerTags.matches(a,"piano"));assertTrue(LayerTags.matches(b,"Piano"));
+        assertTrue(LayerTags.matches(c,null));assertTrue(LayerTags.matches(c,""));
+        assertFalse(LayerTags.matches(c,"Piano"));
+        assertTrue(a.solo);assertTrue(c.included());assertFalse(c.solo);assertTrue(b.muted);
+        assertEquals(Arrays.asList(a,b,c),m.layers);
+        assertEquals("Lead",LayerTags.clean(" Lead\n",48));
+        assertEquals("AB",LayerTags.clean("AB🎵",3));
+    }
+    @Test public void sharingAfterAnUnmuteKeepsBothTracksInPlainAndExtendedMixes()throws Exception{
+        MixFile m=project();
+        Timeline.toggleSolo(m.layers,m.layers.get(0));
+        m.layers.get(1).muted=false;
+        for(int v=1;v<=2;v++){
+            if(v==2)m.layers.get(0).instrument="Guitar";
+            byte[] data=pack(m);
+            assertEquals(0x4d544d4958000000L+v,version(data));
+            MixFile opened=read(data,temp.newFolder());
+            assertTrue(opened.layers.get(0).included());assertTrue(opened.layers.get(1).included());
+            assertTrue(opened.layers.get(2).muted);
+            try(Timeline before=new Timeline(m.layers);Timeline after=new Timeline(opened.layers)){
+                ByteArrayOutputStream x=new ByteArrayOutputStream(),y=new ByteArrayOutputStream();
+                before.export(x);after.export(y);assertArrayEquals(x.toByteArray(),y.toByteArray());
+            }
+        }
+    }
+    @Test public void invalidNoiseAndUnsupportedDivisionsAreRejected()throws Exception{
+        MixFile m=project();
+        m.layers.get(2).noise=4;
+        assertThrows(IOException.class,()->pack(m));
+        m.layers.get(2).noise=0;m.division=9;
+        File dest=temp.newFolder();
+        assertThrows(IOException.class,()->read(pack(m),dest));
+        assertEquals(0,dest.list().length);
     }
     @Test public void editableRoundTrip()throws Exception{
         MixFile original=project();
@@ -50,6 +121,8 @@ public class MixFileTest {
         assertEquals("",t.timingPair);assertEquals(OverdubTiming.UNKNOWN,t.measured);
         assertTrue(m.layers.get(1).muted);assertEquals(120,m.layers.get(1).offset);
         assertEquals(2,m.notes.size());assertEquals(-1,m.notes.get(0).source);
+        assertSame(NoteKind.LYRICS,m.notes.get(0).kind);
+        assertSame(NoteKind.CHORDS_TAB,m.notes.get(1).kind);
         assertEquals(1,m.notes.get(1).source);assertEquals("5h7",m.notes.get(1).body);
         try(Timeline before=new Timeline(original.layers);Timeline after=new Timeline(m.layers)){
             ByteArrayOutputStream x=new ByteArrayOutputStream(),y=new ByteArrayOutputStream();
@@ -81,8 +154,63 @@ public class MixFileTest {
         mix.layers.get(0).pan=101;
         assertThrows(IOException.class,()->read(pack(mix),dir));
         mix.layers.get(0).pan=0;
-        mix.notes.add(new MixFile.Note("bad","",2,3));
+        mix.notes.add(new MixFile.Note("bad","",NoteKind.CHORDS_TAB,3));
         assertThrows(IOException.class,()->read(pack(mix),dir));
         assertEquals(0,dir.list().length);
+    }
+
+    // Write the original v1 layout independently of the current writer.
+    private byte[] oldMix(int trackKind)throws IOException{
+        ByteArrayOutputStream data=new ByteArrayOutputStream();
+        try(DataOutputStream out=new DataOutputStream(new GZIPOutputStream(data))){
+            out.writeLong(0x4d544d4958000001L);out.writeUTF("Old mix");
+            for(int v:new int[]{100,4,1,0,1,75,0})out.writeInt(v);
+            out.writeBoolean(false);
+            out.writeInt(1);out.writeInt(1); // one file, one layer
+            out.writeInt(0);out.writeInt(0);out.writeInt(90);out.writeInt(0);out.writeBoolean(false);
+            out.writeInt(2);
+            for(int i=0;i<2;i++){
+                out.writeInt(i==0?2:trackKind);out.writeInt(i-1);
+                for(String part:new String[]{"Intro",i==0?"  A    B  ":"e|--0---|\nB|----2-|"}){
+                    byte[] bytes=part.getBytes(StandardCharsets.UTF_8);
+                    out.writeInt(bytes.length);out.write(bytes);
+                }
+            }
+            out.writeLong(2);out.writeShort(0);
+        }
+        return data.toByteArray();
+    }
+
+    @Test public void oldRiffsAndChordsShareATypeWithoutCombiningTheirTextOrLinks()throws Exception{
+        MixFile imported=read(oldMix(3),temp.newFolder());
+        MixFile shared=read(pack(imported),temp.newFolder());
+        for(MixFile mix:Arrays.asList(imported,shared)){
+            assertEquals(2,mix.notes.size());
+            MixFile.Note chord=mix.notes.get(0),tab=mix.notes.get(1);
+            assertSame(NoteKind.CHORDS_TAB,chord.kind);
+            assertSame(chord.kind,tab.kind);
+            assertEquals(2,tab.kind.id);
+            assertEquals("Intro",chord.title);assertEquals("Intro",tab.title);
+            assertEquals("  A    B  ",chord.body);assertEquals(-1,chord.source);
+            assertEquals("e|--0---|\nB|----2-|",tab.body);assertEquals(0,tab.source);
+        }
+    }
+
+    @Test public void invalidNoteKindsCannotBecomeTabs()throws Exception{
+        File dir=temp.newFolder();
+        for(int id:new int[]{-1,4,Integer.MAX_VALUE}){
+            assertThrows(IOException.class,()->read(oldMix(id),dir));
+        }
+        assertEquals(0,dir.list().length);
+    }
+
+    @Test public void writingTypesKeepStableIdsAndSearchAliases(){
+        assertEquals(3,NoteKind.values().length);
+        assertSame(NoteKind.NOTE,NoteKind.fromId(0));
+        assertSame(NoteKind.LYRICS,NoteKind.fromId(1));
+        assertSame(NoteKind.CHORDS_TAB,NoteKind.fromId(2));
+        assertSame(NoteKind.CHORDS_TAB,NoteKind.fromId(3));
+        String terms=NoteKind.CHORDS_TAB.searchTerms().toLowerCase(Locale.ROOT);
+        for(String word:new String[]{"chords","tab","tabs","riff"})assertTrue(terms.contains(word));
     }
 }

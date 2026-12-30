@@ -145,7 +145,8 @@ final class Face extends View {
         int bpm=engine.bpm;
         int count=engine.beats;
         String marking=bpm<60?"Largo":bpm<76?"Adagio":bpm<108?"Andante":bpm<120?"Moderato":bpm<168?"Allegro":"Presto";
-        if(engine.silentBar)marking="Keep time";
+        if(engine.countdown>0)marking="In "+engine.countdown;
+        else if(engine.silentBar)marking="Keep time";
         if(shortDial()){compactTempo(canvas,marking);return;}
         if(desk.modern){dial(canvas,marking);return;}
         label(canvas,"BPM",desk.MUTED,12,-71,true);

@@ -16,36 +16,26 @@ final class Engine {
     volatile boolean stopped,repeat,paused;
     volatile Signal.Monitor monitor;
     AudioManager audio;
-    volatile boolean phone;
-    volatile AudioDeviceInfo external;
+    volatile MicInput selectedInput=MicInput.AUTO;
+    private MicInput activeInput=MicInput.AUTO;
+    private int routedId;
+    private boolean focusAccepted;
     volatile String route;
-    static String deviceName(AudioDeviceInfo d){
-        switch(d.getType()){
-            case AudioDeviceInfo.TYPE_BUILTIN_MIC:return "Phone";
-            case AudioDeviceInfo.TYPE_WIRED_HEADSET:return "Wired headset";
-            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
-            case AudioDeviceInfo.TYPE_BLE_HEADSET:return "Bluetooth";
-            default:return d.getProductName().toString();
-        }
-    }
-    private AudioDeviceInfo preferred()throws IOException{
-        if(!phone&&external==null)return null;
-        for(AudioDeviceInfo d:audio.getDevices(AudioManager.GET_DEVICES_INPUTS)){
-            if(phone?d.getType()==AudioDeviceInfo.TYPE_BUILTIN_MIC:d.getId()==external.getId())return d;
-        }
-        throw new IOException("Selected microphone unavailable. Choose another input.");
-    }
     private AudioDeviceInfo checkRoute(AudioRecord mic)throws IOException{
         AudioDeviceInfo d=mic.getRoutedDevice();
         if(d==null){
-            if(phone||external!=null)throw new IOException("Cannot verify microphone. Try Auto.");
-            route=null;return null;
+            if(activeInput.kind!=MicInput.Kind.AUTO)throw new IOException("Cannot verify microphone. Try Auto.");
+            route=null;routedId=-1;return null;
         }
-        if((phone&&d.getType()!=AudioDeviceInfo.TYPE_BUILTIN_MIC)||(external!=null&&external.getId()!=d.getId()))
-            throw new IOException("Android routed to "+deviceName(d)+". Choose another microphone.");
-        route=deviceName(d);return d;
+        if(!activeInput.accepts(d.getId(),d.getType()))
+            throw new IOException("Android used "+MicInput.port(d).name()+" instead. Choose another mic or Auto.");
+        if(d.getId()!=routedId){
+            routedId=d.getId();
+            route=activeInput.routeName(MicInput.port(d),focusAccepted);
+        }
+        return d;
     }
-    volatile int gap;
+    volatile int gap,countIn,countdown;
     volatile boolean silentBar;
     volatile double pitch,phase;
     private volatile PitchTracker.Target target=new PitchTracker.Target(440,-1,new int[0]);
@@ -105,8 +95,10 @@ final class Engine {
     private void start(Mode next,List<Timeline.Take> tracks,File file,boolean preview){
         if(mode!=Mode.IDLE)return;
         pendingSeek=-1;duration=0;loops=0;
-        if(next==Mode.PLAY)for(Timeline.Take t:tracks)if(!t.muted)duration=Math.max(duration,t.start()+t.frames());
+        if(next==Mode.PLAY)duration=Timeline.duration(tracks,false);
         mode=next;stopped=false;position=0;beat=-1;pitch=0;
+        // A live tuner selection can change while the old recorder winds down.
+        activeInput=selectedInput;
         List<Timeline.Take> snapshot=new ArrayList<>(tracks);
         queue.execute(()->{
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO);
@@ -121,7 +113,7 @@ final class Engine {
                 }
             }catch(Exception e){error="Audio stopped. "+e.getMessage();}
             finally{
-                route=null;silentBar=false;pitch=0;beat=-1;level=0;paused=false;
+                route=null;silentBar=false;countdown=0;pitch=0;beat=-1;level=0;paused=false;
                 events.finished(take,error);
             }
         });
@@ -132,8 +124,9 @@ final class Engine {
         int size=Math.max(16384,AudioRecord.getMinBufferSize(RATE,channel,format)*2);
         AudioRecord mic=new AudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION,RATE,channel,format,size);
         try{
-            AudioDeviceInfo chosen=preferred();
-            if(chosen!=null&&!mic.setPreferredDevice(chosen))throw new IOException("Android rejected this microphone.");
+            routedId=-1;
+            activeInput=activeInput.apply(audio,mic);
+            focusAccepted=activeInput.requestFocus(mic);
             mic.startRecording();
             if(mic.getRecordingState()!=AudioRecord.RECORDSTATE_RECORDING)throw new IOException("Microphone unavailable");
             return mic;
@@ -171,8 +164,9 @@ final class Engine {
             if(input!=null&&output!=null&&(input.getId()!=inputId||output.getId()!=outputId)){
                 inputId=input.getId();outputId=output.getId();
                 // Store a local device-pair key, without addresses or device names.
-                timing.route(Integer.toHexString(Objects.hash(input.getType(),input.getProductName().toString(),
-                    output.getType(),output.getProductName().toString())));
+                String pair=Integer.toHexString(Objects.hash(input.getType(),input.getProductName().toString(),
+                    output.getType(),output.getProductName().toString()));
+                timing.route(activeInput.timingKey(pair,focusAccepted));
             }
             if(timing.ready())return;
             try{
@@ -195,13 +189,14 @@ final class Engine {
                         if(done||stopped)break;
                         throw new IOException("Microphone interrupted");
                     }
-                    Timeline.pcm(captured,n,raw,save);
-                    frames+=n;position=frames;
-                    if(frames%12000<n)save.flush();
-                    if(!done&&!stopped&&frames>=nextCheck){
+                    // Reject a misrouted stream before saving its first block as a take.
+                    if(frames>=nextCheck){
                         observe(checkRoute(mic));
                         nextCheck=frames+RATE/5;
                     }
+                    Timeline.pcm(captured,n,raw,save);
+                    frames+=n;position=frames;
+                    if(frames%12000<n)save.flush();
                     int peak=0;
                     for(int i=0;i<n;i++)peak=Math.max(peak,Math.abs((int)captured[i]));
                     level=Math.max(peak/32768f,level*.92f);
@@ -229,6 +224,7 @@ final class Engine {
     private void stream(Mode next,List<Timeline.Take> tracks,Timeline.Take take,boolean preview)throws IOException{
         boolean record=next==Mode.RECORD||next==Mode.CALIBRATE;
         Signal.Clock pulse=preview?null:new Signal.Clock();
+        if(next==Mode.CLICK)pulse.countIn(countIn,beats);
         short[] mixed=new short[BLOCK*2];
         AudioTrack speaker=null;
         try(Timeline mix=new Timeline(next==Mode.CLICK?Collections.emptyList():tracks,next==Mode.PLAY&&!preview)){
@@ -288,6 +284,7 @@ final class Engine {
                     }
                 }
                 silentBar=next==Mode.CLICK&&pulse.silent(gap);
+                countdown=pulse.countdown();
                 beat=silentBar?-1:pulse.beat();
             }else beat=-1;
             if(next==Mode.CALIBRATE){

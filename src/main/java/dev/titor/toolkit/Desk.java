@@ -6,7 +6,6 @@ import android.content.*;
 import android.content.pm.PackageManager;
 import android.graphics.*;
 import android.media.AudioManager;
-import android.media.AudioDeviceInfo;
 import android.graphics.drawable.*;
 import android.os.*;
 import android.text.*;
@@ -43,13 +42,24 @@ public final class Desk extends Activity {
         v.setTypeface(modern?Typeface.create("sans-serif",Typeface.BOLD):Typeface.SERIF);
         if(modern)v.setLetterSpacing(-.035f);
     }
+    ImageButton iconAction(int icon,String label,Runnable action){
+        ImageButton b=new ImageButton(this);
+        b.setImageResource(icon);
+        b.setContentDescription(label);b.setTooltipText(label);
+        b.setBackground(new RippleDrawable(android.content.res.ColorStateList.valueOf(0x33ffffff),
+                null,shape(TEXT,24)));
+        b.setColorFilter(TEXT);pad(b,0,0);
+        b.setMinimumWidth(dp(48));b.setMinimumHeight(dp(48));
+        b.setOnClickListener(v->action.run());
+        return b;
+    }
     TextView eyebrow(String label){
         TextView v=text(label.toUpperCase(Locale.ROOT),12,MUTED,true);
         v.setLetterSpacing(.13f);return v;
     }
     static final int MATCH=-1,WRAP=-2;
     String[] TUNINGS; int[][] NOTES; Tuning tuning;
-    static final String[] DEFAULTS={"Chromatic","Guitar · Standard","Guitar · Drop D","Guitar · E♭","Guitar · D standard",
+    static final String[] DEFAULTS={"Chromatic · Piano & more","Guitar · Standard","Guitar · Drop D","Guitar · E♭","Guitar · D standard",
         "Guitar · Drop C","DADGAD","Guitar · Open G","Guitar · Open D","September Ends","7-string","7-string · Drop A",
         "Bass","Bass · Drop D","Bass · E♭","5-string bass","Ukulele · High G","Ukulele · Low G","Baritone ukulele",
         "Violin","Viola","Cello","Mandolin","Banjo · Open G","Banjo · Double C"};
@@ -84,6 +94,14 @@ public final class Desk extends Activity {
     Notebook book;
     Journal journal;
     private Runnable permissionAction;
+    private boolean resumed, pendingTunerStart;
+    private Intent pendingMix;
+    private final Runnable tunerPermission=()->{
+        if(tab==1){
+            pendingTunerStart=true;
+            startTunerIfReady();
+        }
+    };
     private final ArrayDeque<Long> taps=new ArrayDeque<>();
     private boolean front;
     private final BroadcastReceiver unplugged=new BroadcastReceiver(){
@@ -110,7 +128,6 @@ public final class Desk extends Activity {
         ((Toolkit)getApplication()).engine.repeat=prefs.getBoolean("repeat",false);
         palette(prefs.getBoolean("studioLook",true));
         app=(Toolkit)getApplication();app.desk=this;engine=app.engine;
-        engine.phone=prefs.getBoolean("phoneMic",false);
         engine.bpm=prefs.getInt("tempo",100);engine.beats=prefs.getInt("beats",4);
         engine.voice=prefs.getInt("voice",0);engine.division=prefs.getInt("division",1);
         engine.volume=prefs.getInt("volume",75);engine.mask=prefs.getInt("mask",1);
@@ -119,6 +136,7 @@ public final class Desk extends Activity {
         tolerance=prefs.getInt("tolerance",3);
         preset=prefs.getInt("preset",1);reference=prefs.getInt("reference",440);
         tuning=new Tuning(this);engine.gap=prefs.getInt("gap",0);
+        engine.countIn=prefs.getInt("countIn",0);
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         root=column(); root.setBackgroundColor(BG);
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
@@ -144,11 +162,20 @@ public final class Desk extends Activity {
         if(engine.mode==RECORD)show(2);
         else if(engine.mode==PLAY){
             show(app.playingInSong&&book.restorePlayingSong(app.project)?3:2);
-        }else if(engine.mode!=RECORD)navigation.launch();
+        }else if(b==null&&MixTransfer.incoming(getIntent()))show(2);
+        else navigation.launch();
         if(b==null)studio.transfer.receive(getIntent());
     }
     @Override protected void onNewIntent(Intent intent){
         super.onNewIntent(intent);
+        if(tab==1&&MixTransfer.incoming(intent)){
+            // Opening a shared mix must not resume listening underneath the import dialog.
+            show(2);
+            if(engine.mode==TUNE){
+                pendingMix=intent;
+                return;
+            }
+        }
         studio.transfer.receive(intent);
     }
     void show(int target){
@@ -156,6 +183,7 @@ public final class Desk extends Activity {
         if(engine.mode==CALIBRATE&&target!=SETTINGS){
             toast("Finish or cancel calibration first.");return;
         }
+        if(tab!=target)pendingTunerStart=target==1&&autoTuner();
         if(engine.mode==TUNE&&target!=1)engine.stop();
         if(target==PITCH&&pitchPage!=null){
             new AlertDialog.Builder(this).setTitle("Reload PitchTrace?").setMessage("This will close the current exercise.")
@@ -191,7 +219,9 @@ public final class Desk extends Activity {
                 if(compactHeight())pad(body,12,2);
                 metronome();
                 LinearLayout footer=row();
-                pad(footer,16,compactHeight()?2:6);expand(footer,transport);page.addView(footer);
+                pad(footer,12,compactHeight()?2:6);
+                expand(footer,transport,narrowLabels()?1f:1.3f);expand(footer,countInButton());
+                page.addView(footer);
             }
             sync();return;
         }
@@ -224,6 +254,13 @@ public final class Desk extends Activity {
         book.finished();
         if(stage.getChildCount()==0)navigation.launch();
         if(error!=null)toast(error);
+        // A click or a previous mic session may have been winding down on entry.
+        startTunerIfReady();
+        if(pendingMix!=null){
+            Intent incoming=pendingMix;
+            pendingMix=null;
+            if(tab==2&&!isFinishing())studio.transfer.receive(incoming);
+        }
         sync();
         if(studio.visible()){studio.refresh();studio.updateTransport();}
     }
@@ -318,8 +355,8 @@ public final class Desk extends Activity {
             if(wide)horizontal(body,accents);else body.addView(accents);
             if(!compactHeight())add(body,clickVolume(false),6);
             LinearLayout practice=row();
-            expand(practice,button("Divide ×"+engine.division+"   ▾",BG,()->choose("Clicks per beat",new String[]{"One","Two","Triplets","Four"},i->{engine.division=i+1;refreshRhythm();})));
-            expand(practice,practiceButton(),1.45f);
+            expand(practice,subdivisions());
+            expand(practice,practiceButton());
             add(body,practice,2);
             return;
         }
@@ -329,17 +366,38 @@ public final class Desk extends Activity {
         section("Rhythm");
         LinearLayout rhythm=row();
         expand(rhythm,button(engine.beats+" beats  ▾",TILE,()->choose("Beats per bar",new String[]{"1","2","3","4","5","6","7","8","9","10","11","12"},i->{engine.beats=i+1;refreshRhythm();})));
-        expand(rhythm,button("Divide ×"+engine.division+"  ▾",TILE,()->choose("Clicks per beat",new String[]{"One","Two","Triplets","Four"},i->{engine.division=i+1;refreshRhythm();})));
+        expand(rhythm,subdivisions());
         body.addView(rhythm);
         LinearLayout accents=row();
         for(int i=0;i<engine.beats;i++){
             accents.addView(accent(i),dp(48),dp(48));gap(accents,5);
         }
         horizontal(body,accents);
-        add(body,text("Tap a beat to accent it.",13,MUTED,false),6);
+        LinearLayout lead=row();
+        expand(lead,text("Tap a beat to accent it.",13,MUTED,false));expand(lead,countInButton());
+        add(body,lead,6);
         section("Click sound");
         add(body,button(Signal.VOICES[engine.voice]+"  ▾",TILE,()->choose("Click sound",Signal.VOICES,i->{engine.voice=i;refreshRhythm();})),0);
         body.addView(slider("Click volume",100,engine.volume,v->{engine.volume=v;saveAfterDrag();}));practice();
+    }
+    private Button subdivisions(){
+        Button choice=button(getString(R.string.subdivisions,engine.division),modern?BG:TILE,()->
+            choose("Clicks per beat",Signal.DIVISIONS,i->{engine.division=i+1;refreshRhythm();}));
+        if(narrowLabels())choice.setTextSize(13);
+        pad(choice,3,2);
+        return choice;
+    }
+    private Button countInButton(){
+        String[] labels={"Off","1 bar","2 bars","3 bars","4 bars"};
+        String text="Count-in"+(narrowLabels()?" ":" · ")+labels[engine.countIn].replace(' ','\u00a0')+"\u00a0▾";
+        Button b=button(text,TILE,()->choose("Count-in before Start",labels,i->{
+            engine.countIn=i;
+            prefs.edit().putInt("countIn",i).apply();
+            if(engine.mode==CLICK)toast("Count-in applies on the next start.");
+            show(0);
+        }));
+        b.setTextSize(13);pad(b,3,2);
+        return b;
     }
     void practice(){add(body,practiceButton(),8);}
     Button practiceButton(){
@@ -363,6 +421,22 @@ public final class Desk extends Activity {
         section("Microphone");
         add(body,inputPicker(),0);
         add(body,text("Tune and Tracks share this input. PitchTrace has its own microphone selector.",14,MUTED,false),9);
+        CheckBox automatic=new CheckBox(this);
+        automatic.setText(R.string.tuner_auto_start);
+        automatic.setTextColor(TEXT);automatic.setMinimumHeight(dp(48));
+        automatic.setButtonTintList(android.content.res.ColorStateList.valueOf(BRASS));
+        automatic.setChecked(autoTuner());
+        automatic.setOnCheckedChangeListener((b,on)->setAutoTuner(on));
+        add(body,automatic,4);
+        Button reduction=button("",TILE,()->{});
+        Runnable label=()->reduction.setText(getString(R.string.take_noise,RoomNoise.LEVELS[prefs.getInt("takeNoise",0)]));
+        label.run();
+        reduction.setOnClickListener(v->choose("Noise reduction for new takes",RoomNoise.LEVELS,level->{
+            prefs.edit().putInt("takeNoise",level).apply();
+            label.run();
+        }));
+        add(body,reduction,8);
+        add(body,text("Applies to new takes. Change it per layer in •••. The original audio stays untouched.",14,MUTED,false),5);
         add(body,button(engine.mode==CALIBRATE?"Cancel calibration":"Calibrate overdub sync",TILE,()->{
             if(engine.mode==CALIBRATE){engine.stop();return;}
             if(engine.mode!=IDLE){toast("Stop audio first.");return;}
@@ -432,6 +506,7 @@ public final class Desk extends Activity {
     }
     void tuner(){
         engine.setTarget(reference,lock,strings());
+        startTunerIfReady();
         boolean diagram=stringView&&strings().length>0;
         LinearLayout opts=row();
         String name=TUNINGS[preset];
@@ -535,10 +610,31 @@ public final class Desk extends Activity {
             row.addView(b,new LinearLayout.LayoutParams(0,WRAP,1));
         }
     }
+    private boolean autoTuner(){return prefs.getBoolean("tunerAutoStart",true);}
+    private void setAutoTuner(boolean on){
+        prefs.edit().putBoolean("tunerAutoStart",on).apply();
+        if(tab!=1)return;
+        pendingTunerStart=on&&(engine.mode!=TUNE||engine.stopped);
+        if(!on&&engine.mode==TUNE)engine.stop();
+        if(on)startTunerIfReady();
+    }
+    // A request belongs to one visit, not to each redraw of the tuner.
+    private void startTunerIfReady(){
+        if(!pendingTunerStart||!resumed||tab!=1||isFinishing()||app.desk!=this||
+                engine.mode!=IDLE||permissionAction!=null)return;
+        pendingTunerStart=false;
+        if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)==PackageManager.PERMISSION_GRANTED){
+            engine.start(TUNE,Collections.emptyList(),null);
+            sync();
+        }else if(!prefs.getBoolean("tunerMicDenied",false)&&!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)){
+            microphone(tunerPermission);
+        }
+    }
     private LinearLayout listeningBar(){
         transport=button("Start microphone",TEXT,()->{
+            pendingTunerStart=false;
             if(engine.mode==TUNE)engine.stop();
-            else if(engine.mode==IDLE)microphone(()->{if(tab==1){engine.start(TUNE,Collections.emptyList(),null);sync();}});
+            else if(engine.mode==IDLE&&permissionAction==null)microphone(tunerPermission);
         });
         LinearLayout listen=row();
         if(modern)pad(listen,compactHeight()?9:16,compactHeight()?2:6);
@@ -548,11 +644,13 @@ public final class Desk extends Activity {
     }
     private void tunerOptions(){
         choose("Tuner options",new String[]{"Reference pitch   ·   A "+reference+" Hz","In tune   ·   ±"+tolerance+" cents",
-                "Play reference tone",preset>=DEFAULTS.length?"Edit tuning":"New tuning"},i->{
+                "Play reference tone",preset>=DEFAULTS.length?"Edit tuning":"New tuning",
+                getString(autoTuner()?R.string.tuner_auto_on:R.string.tuner_auto_off)},i->{
             if(i==0)chooseReference();
             if(i==1)chooseTolerance();
             if(i==2)tuning.tone();
             if(i==3)tuning.edit();
+            if(i==4)setAutoTuner(!autoTuner());
         });
     }
     private void chooseTolerance(){
@@ -564,37 +662,32 @@ public final class Desk extends Activity {
     private void updateInput(){
         String route=engine.route;
         displayedRoute=route;
-        String label=route!=null?"Using "+route:"Mic · "+(engine.phone?"Phone":engine.external==null?"Auto":Engine.deviceName(engine.external))+" ▾";
+        String label=route==null?"Mic · "+engine.selectedInput.label+" ▾":
+            (engine.selectedInput.focus()?route:"Using "+route)+(tab==1?" ▾":"");
         if(!label.contentEquals(inputButton.getText()))inputButton.setText(label);
+        inputButton.setTooltipText(label);
     }
     Button inputPicker(){
         inputButton=button("",TILE,()->{
-            if(engine.mode!=IDLE){toast("Stop audio to change the microphone.");return;}
-            List<AudioDeviceInfo> devices=new ArrayList<>();
-            List<String> names=new ArrayList<>();
-            names.add("Automatic · Android default");
-            names.add("Phone · Built-in microphone");
-            for(AudioDeviceInfo device:engine.audio.getDevices(AudioManager.GET_DEVICES_INPUTS)){
-                switch(device.getType()){
-                    case AudioDeviceInfo.TYPE_WIRED_HEADSET:
-                    case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
-                    case AudioDeviceInfo.TYPE_BLE_HEADSET:
-                    case AudioDeviceInfo.TYPE_USB_DEVICE:
-                    case AudioDeviceInfo.TYPE_USB_HEADSET:
-                    case AudioDeviceInfo.TYPE_USB_ACCESSORY:
-                    case AudioDeviceInfo.TYPE_LINE_ANALOG:
-                    case AudioDeviceInfo.TYPE_LINE_DIGITAL:
-                        devices.add(device);names.add(Engine.deviceName(device)+" · "+device.getId());break;
-                    default:break;
-                }
+            if(engine.mode!=IDLE&&engine.mode!=TUNE){toast("Stop audio to change the microphone.");return;}
+            List<MicInput> choices=MicInput.choices(engine.audio);
+            String[] names=new String[choices.size()];
+            for(int i=0;i<names.length;i++){
+                MicInput choice=choices.get(i);
+                names[i]=choice.title+(choice.matches(engine.selectedInput)?"   ✓":"");
             }
-            choose("Microphone for Tune and Tracks",names.toArray(new String[0]),i->{
-                engine.external=i>=2?devices.get(i-2):null;
-                engine.phone=i==1;
-                prefs.edit().putBoolean("phoneMic",engine.phone).apply();
+            choose("Microphone",names,i->{
+                if(engine.mode!=IDLE&&engine.mode!=TUNE)return;
+                MicInput choice=choices.get(i);
+                if(choice.matches(engine.selectedInput)&&choice.id==engine.selectedInput.id)return;
+                boolean restart=tab==1&&engine.mode==TUNE&&!engine.stopped;
+                engine.selectedInput=choice;
+                choice.save(prefs);
+                if(restart){pendingTunerStart=true;engine.stop();}
                 updateInput();
             });
         });
+        inputButton.setMaxLines(2);inputButton.setEllipsize(TextUtils.TruncateAt.END);
         updateInput();return inputButton;
     }
     void recordingPermission(Runnable action){
@@ -614,6 +707,10 @@ public final class Desk extends Activity {
         super.onRequestPermissionsResult(code,names,results);
         Runnable action=permissionAction;permissionAction=null;
         if(code==11){if(action!=null)action.run();return;}
+        if(code==10&&action==tunerPermission){
+            boolean denied=results.length==0||results[0]!=PackageManager.PERMISSION_GRANTED;
+            prefs.edit().putBoolean("tunerMicDenied",denied).apply();
+        }
         if(code==10&&action!=null&&results.length>0&&results[0]==0)action.run();
         else {
             if(pitchPage!=null)pitchPage.deny();
@@ -640,7 +737,15 @@ public final class Desk extends Activity {
         if(Build.VERSION.SDK_INT>=33)registerReceiver(unplugged,filter,RECEIVER_NOT_EXPORTED);
         else registerReceiver(unplugged,filter);
     }
+    @Override protected void onResume(){
+        super.onResume();resumed=true;
+        startTunerIfReady();
+    }
+    @Override protected void onPause(){
+        resumed=false;super.onPause();
+    }
     protected void onStop(){
+        if(tab==1&&engine.mode==TUNE&&!engine.stopped)pendingTunerStart=autoTuner();
         if(pitchPage!=null){pitchPage.close();pitchPage=null;}
         book.flush();studio.flush();
         front=false;ui.removeCallbacks(refresh);unregisterReceiver(unplugged);if(engine.mode!=PLAY&&engine.mode!=RECORD)engine.stop();

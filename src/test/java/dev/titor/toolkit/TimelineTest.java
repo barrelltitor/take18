@@ -21,6 +21,74 @@ public class TimelineTest {
     }
     private int sample(int index){return (index*37)%21001-10500;}
 
+    @Test public void soloThenUnmuteOneWhilePlayingThenReleaseAll()throws Exception{
+        Timeline.Take a=recording(4000),b=recording(7200),c=recording(9900);
+        // Even a previously muted layer comes back when the active Solo is tapped again.
+        c.muted=true;
+        List<Timeline.Take> layers=Arrays.asList(a,b,c);
+        short[] out=new short[Timeline.BLOCK];
+        try(Timeline m=new Timeline(layers,true)){
+            m.readLive(0,out);
+            Timeline.toggleSolo(layers,a);
+            assertTrue(a.solo);assertFalse(a.muted);assertTrue(b.muted);assertTrue(c.muted);
+            assertEquals(4000,Timeline.duration(layers,true));
+            m.readLive(480,out);
+            assertEquals(2*sample(480),out[0]); // previous block fades out
+            assertEquals(4000,m.end);assertEquals(sample(780),out[300]);
+            b.muted=false;
+            assertFalse(b.solo);assertTrue(a.solo);assertTrue(c.muted);
+            assertEquals(7200,Timeline.duration(layers,true));
+            m.readLive(960,out);
+            assertEquals(7200,m.end);assertEquals(sample(1260)*2,out[300]);
+            try(Timeline copy=new Timeline(layers)){
+                Timeline.toggleSolo(layers,a);
+                for(Timeline.Take t:layers){assertFalse(t.solo);assertFalse(t.muted);}
+                // A recording or export that already started keeps its original mix.
+                copy.read(2000,out);assertEquals(sample(2300)*2,out[300]);
+                assertEquals(7200,copy.end);
+            }
+            m.readLive(1440,out);
+            assertEquals(9900,m.end);
+            assertEquals(Timeline.limit(3*sample(1740)),out[300]);
+        }
+    }
+
+    @Test public void anotherSoloSwitchesToOneTrackEvenWhenFilesAreShared()throws Exception{
+        Timeline.Take a=recording(4000),b=new Timeline.Take(a.file),c=recording(9000);
+        List<Timeline.Take> layers=Arrays.asList(a,b,c);
+        a.muted=true;
+        Timeline.toggleSolo(layers,a);
+        assertTrue(a.included());assertFalse(b.included());assertFalse(c.included());
+        b.muted=false;
+        Timeline.toggleSolo(layers,c);
+        assertFalse(a.solo);assertFalse(b.solo);assertTrue(c.solo);
+        assertTrue(a.muted);assertTrue(b.muted);assertFalse(c.muted);
+        c.muted=true;
+        assertEquals(0,Timeline.duration(layers,true));
+        Timeline.toggleSolo(layers,c);
+        for(Timeline.Take t:layers){assertTrue(t.included());assertFalse(t.solo);}
+    }
+
+    @Test public void legacySoloMasksBecomeOrdinaryMutes()throws Exception{
+        Timeline.Take a=recording(4000),b=recording(7200),c=recording(9900);
+        List<Timeline.Take> layers=Arrays.asList(a,b,c);
+        a.muted=true;c.muted=true;
+        BitSet selected=new BitSet();
+        Timeline.restoreLegacySolos(layers,selected);
+        assertTrue(a.muted);assertTrue(b.included());assertTrue(c.muted);
+        selected.set(0);selected.set(2);
+        Timeline.restoreLegacySolos(layers,selected);
+        assertTrue(a.included());assertTrue(b.muted);assertTrue(c.included());
+        assertFalse(a.solo||b.solo||c.solo);
+        selected.clear(2);
+        Timeline.restoreLegacySolos(layers,selected);
+        assertTrue(a.solo);assertTrue(a.included());assertTrue(b.muted);assertTrue(c.muted);
+        Timeline.unmuteAll(layers);
+        for(Timeline.Take t:layers){
+            assertTrue(t.included());assertFalse(t.solo);
+        }
+    }
+
     @Test public void repeatAtPartialBlockAndCrossReadWindows()throws Exception{
         Timeline.Take t=recording(31761);t.offset=-3;
         short[] stereo=new short[Timeline.BLOCK*2];

@@ -21,6 +21,9 @@
  <string name="show_bpms">Tempos</string>
  <string name="show_charts">Fretbook</string>
  <string name="nav_labels">Show shortcut labels</string>
+ <string name="tuner_auto_start">Start the mic when I open Tune</string>
+ <string name="tuner_auto_on">Auto-start mic · On</string>
+ <string name="tuner_auto_off">Auto-start mic · Off</string>
  <string name="repeat_mix">Repeat</string>
  <string name="mic_collapsed">Mic &amp; click\u00a0▸</string>
  <string name="mic_expanded">Mic &amp; click\u00a0▾</string>
