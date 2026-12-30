@@ -2,6 +2,7 @@ package dev.titor.toolkit;
 
 import android.media.*;
 import android.os.Process;
+import android.os.SystemClock;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -36,6 +37,7 @@ final class Engine {
         return d;
     }
     volatile int gap,countIn,countdown;
+    final MetronomeTimer timer=new MetronomeTimer(SystemClock::elapsedRealtime);
     volatile boolean silentBar;
     volatile double pitch,phase;
     private volatile PitchTracker.Target target=new PitchTracker.Target(440,-1,new int[0]);
@@ -242,8 +244,11 @@ final class Engine {
         long frame=0;
         Signal.Monitor priorClick=null;
         speaker.play();
+        if(next==Mode.CLICK)timer.restart();
         while(!stopped){
-            int frames=BLOCK;
+            long left=next==Mode.CLICK?timer.framesLeft(frame):Long.MAX_VALUE;
+            if(left==0)break;
+            int frames=(int)Math.min(BLOCK,left);
             if(next==Mode.PLAY){
                 if(paused||pendingSeek>=0){
                     speaker.pause();
@@ -283,6 +288,7 @@ final class Engine {
                         mixed[i+1]=Timeline.limit(mixed[i+1]+click);
                     }
                 }
+                if(next==Mode.CLICK)MetronomeTimer.fade(mixed,frames,left);
                 silentBar=next==Mode.CLICK&&pulse.silent(gap);
                 countdown=pulse.countdown();
                 beat=silentBar?-1:pulse.beat();
@@ -299,6 +305,7 @@ final class Engine {
             }
             frame+=frames;
             if(!record&&pendingSeek<0)position=frame;
+            if(left==frames)break;
         }
         if(!stopped)speaker.stop();
     }

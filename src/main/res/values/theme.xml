@@ -29,4 +29,15 @@
  <string name="mic_expanded">Mic &amp; click\u00a0▾</string>
  <string name="include_notes">Include attached notes (%1$d)</string>
  <string name="playback_time">%1$s / %2$s</string>
+ <string name="timer_title">Metronome timer</string>
+ <string name="timer_off">Off</string>
+ <string name="timer_button">Timer %1$s\u00a0▾</string>
+ <string name="timer_description">Metronome timer, %1$s</string>
+ <string name="timer_minutes">Minutes</string>
+ <string name="timer_seconds">Seconds</string>
+ <string name="timer_preset">%1$d min</string>
+ <string name="timer_set">Set timer</string>
+ <string name="timer_empty">Enter a duration or choose Off</string>
+ <string name="timer_minutes_error">Enter 0 to 999 minutes</string>
+ <string name="timer_seconds_error">Enter 0 to 59 seconds</string>
 </resources>

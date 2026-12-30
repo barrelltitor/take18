@@ -96,6 +96,7 @@ final class Backup {
             case "volume" -> value instanceof Integer n&&n>=0&&n<=100;
             case "tolerance" -> value instanceof Integer n&&n>=1&&n<=10;
             case "countIn","gap" -> value instanceof Integer n&&n>=0&&n<=4;
+            case "timerSeconds" -> value instanceof Integer n&&n>=0&&n<=MetronomeTimer.MAX_SECONDS;
             case "takeNoise" -> value instanceof Integer n&&n>=0&&n<RoomNoise.LEVELS.length;
             case "reference" -> value instanceof Integer n&&n>=420&&n<=460;
             case "project","mixCount" -> value instanceof Integer n&&n>0&&n<=100000;

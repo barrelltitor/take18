@@ -69,6 +69,7 @@ jobs:
             echo "::error::Release $tag already exists. Update version.properties for a new release."
             exit 1
           fi
+          subject=$(git log -1 --format=%s "$GITHUB_SHA")
           gh release create "$tag" "$RUNNER_TEMP/Take18.apk" --target "$GITHUB_SHA" \
-            --title "Take18 $VERSION" --notes "Download **Take18.apk** below and open it on your Android device." --latest
+            --title "Take18 $VERSION" --notes "$subject" --latest
           echo "[Download Take18.apk]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/Take18.apk)" >> "$GITHUB_STEP_SUMMARY"

@@ -86,6 +86,7 @@ public final class Desk extends Activity {
     int tolerance;
     PitchPage pitchPage;
     Button transport,inputButton;
+    private TimerControl timer;
     final Handler ui=new Handler(Looper.getMainLooper());
     Toolkit app;
     Engine engine;
@@ -117,6 +118,7 @@ public final class Desk extends Activity {
             refreshMode=engine.mode;
             if(inputButton!=null&&engine.route!=displayedRoute)updateInput();
             if(face!=null&&engine.mode!=IDLE)face.invalidate();
+            if(timer!=null&&engine.mode==CLICK)timer.refresh();
             if(studio.visible()&&(engine.mode==PLAY||engine.mode==RECORD))studio.refresh();
             if(tab==4)journal.refresh();
             ui.postDelayed(this,engine.mode==IDLE||engine.paused?300:engine.mode==TUNE?16:40);
@@ -137,6 +139,7 @@ public final class Desk extends Activity {
         preset=prefs.getInt("preset",1);reference=prefs.getInt("reference",440);
         tuning=new Tuning(this);engine.gap=prefs.getInt("gap",0);
         engine.countIn=prefs.getInt("countIn",0);
+        engine.timer.set(prefs.getInt("timerSeconds",0),0);
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         root=column(); root.setBackgroundColor(BG);
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
@@ -193,7 +196,7 @@ public final class Desk extends Activity {
         if((target==1||target==2||target==PITCH)&&engine.mode==CLICK)engine.stop();
         if(pitchPage!=null){pitchPage.close();pitchPage=null;}
         studio.detach();book.detach();
-        inputButton=null;tab=target;face=null;transport=null;mixDock=null;
+        inputButton=null;tab=target;face=null;transport=null;mixDock=null;timer=null;
         stage.removeAllViews();
         navigation.draw();
         if(tab==PITCH){pitchPage=new PitchPage(this);pitchPage.open();sync();return;}
@@ -220,7 +223,7 @@ public final class Desk extends Activity {
                 metronome();
                 LinearLayout footer=row();
                 pad(footer,12,compactHeight()?2:6);
-                expand(footer,transport,narrowLabels()?1f:1.3f);expand(footer,countInButton());
+                expand(footer,transport,1.15f);expand(footer,countInButton(),1.25f);expand(footer,timer.button);
                 page.addView(footer);
             }
             sync();return;
@@ -244,6 +247,7 @@ public final class Desk extends Activity {
             ui.post(refresh);
         }
         if(library!=null)library.syncTempo();
+        if(timer!=null)timer.refresh();
         if(transport!=null)transport.setText(tab==1?(engine.mode==TUNE?"Stop listening":"Start microphone"):
                 (engine.mode==CLICK?"■   Stop":"▶   Start"));
         root.setKeepScreenOn(running&&engine.mode!=PLAY);
@@ -318,6 +322,7 @@ public final class Desk extends Activity {
         return volume;
     }
     void metronome(){
+        timer=new TimerControl(this);
         LinearLayout card=body;
         if(modern){
             LinearLayout top=row();
@@ -361,7 +366,9 @@ public final class Desk extends Activity {
             return;
         }
         LinearLayout play=row();transport=button("Start",TEXT,this::click);
-        expand(play,transport);expand(play,button("Song tempos",TILE,()->{library.browser=false;book.page=Notebook.FRETBOOK;show(3);}));
+        Button songs=button("Song tempos",TILE,()->{library.browser=false;book.page=Notebook.FRETBOOK;show(3);});
+        songs.setTextSize(13);pad(songs,3,2);
+        expand(play,transport);expand(play,timer.button);expand(play,songs,1.2f);
         add(body,play,10);
         section("Rhythm");
         LinearLayout rhythm=row();
