@@ -84,9 +84,8 @@ final class Library {
     }
     void syncTempo(){
         if(tempo==null)return;
-        boolean playing=d.engine.mode==Engine.Mode.CLICK;
-        tempo.setText(d.getString(R.string.transport,playing?"■":"▶",d.engine.bpm));
-        tempo.setContentDescription(playing?"Stop metronome":"Play metronome");
+        tempo.setText(d.getString(R.string.transport,d.clickSymbol(),d.engine.bpm));
+        tempo.setContentDescription(d.getString(R.string.click_description,d.clickLabel()));
     }
     private void create(){
         if(catalog.isEmpty())offline();shell=d.column();shell.setBackgroundColor(d.BG);

@@ -10,6 +10,87 @@ public class MetronomeTimerTest {
     private long millis;
     private final MetronomeTimer timer=new MetronomeTimer(()->millis);
 
+    @Test public void resumeKeepsFractionalSecondsAndDoesNotChargeForTimeAway(){
+        timer.set(10,0);
+        Signal.Clock pulse=timer.start(new Signal.Clock());
+        long first=2L*RATE+137;
+        timer.pause(first,pulse);
+        assertTrue(timer.paused());
+        millis+=86400000;
+        assertEquals(8,timer.secondsLeft(first));
+        assertEquals(10L*RATE-first,timer.framesLeft(0));
+        assertSame(pulse,timer.start(new Signal.Clock()));
+        assertFalse(timer.paused());
+        long second=3L*RATE+239;
+        timer.pause(second,pulse);
+        millis+=86400000;
+        timer.start(new Signal.Clock());
+        long remaining=10L*RATE-first-second;
+        assertEquals(remaining,timer.framesLeft(0));
+        assertEquals(1,timer.framesLeft(remaining-1));
+        assertEquals(0,timer.framesLeft(remaining));
+        // Expiration, unlike pause, starts the next session at the full setting.
+        Signal.Clock fresh=new Signal.Clock();
+        assertSame(fresh,timer.start(fresh));
+        assertEquals(10,timer.secondsLeft(0));
+    }
+
+    @Test public void pausingDuringCountInAndQuietBarsKeepsTheSameSampleGrid(){
+        timer.set(8,0);
+        Signal.Clock control=new Signal.Clock(),pulse=timer.start(new Signal.Clock());
+        control.countIn(1,2);pulse.countIn(1,2);
+        int frame=0;
+        for(int i=0;i<4*RATE;i++){
+            if(i==RATE/3||i==2*RATE+315){
+                if(i<RATE)assertTrue(pulse.countdown()>0);
+                else assertTrue(pulse.silent(1));
+                timer.pause(frame,pulse);
+                millis+=60000;
+                pulse=timer.start(new Signal.Clock());
+                frame=0;
+            }
+            assertEquals(control.tick(120,2,3,1,1),pulse.tick(120,2,3,1,1));
+            assertEquals(control.countdown(),pulse.countdown());
+            assertEquals(control.silent(1),pulse.silent(1));
+            frame++;
+        }
+        assertEquals(4L*RATE,timer.framesLeft(frame));
+    }
+
+    @Test public void pauseAfterAnAudioStallKeepsTheShorterWallTimeLimit(){
+        timer.set(10,0);
+        Signal.Clock pulse=timer.start(new Signal.Clock());
+        millis=6500;
+        timer.pause(3L*RATE,pulse);
+        millis+=30000;
+        timer.start(new Signal.Clock());
+        assertEquals(3500L*RATE/1000,timer.framesLeft(0));
+        millis+=3500;
+        assertEquals(0,timer.framesLeft(RATE));
+        timer.pause(RATE,pulse);
+        assertFalse(timer.paused());
+    }
+
+    @Test public void resetEditingAndOffDiscardTheSavedBeat(){
+        Signal.Clock old=new Signal.Clock(),fresh=new Signal.Clock();
+        timer.set(10,0);
+        timer.pause(3L*RATE,old);
+        timer.restart();
+        assertFalse(timer.paused());
+        assertSame(fresh,timer.start(fresh));
+        assertEquals(10,timer.secondsLeft(0));
+        timer.pause(3L*RATE,old);
+        timer.set(20,0);
+        assertFalse(timer.paused());
+        assertSame(fresh,timer.start(fresh));
+        assertEquals(20,timer.secondsLeft(0));
+        timer.pause(3L*RATE,old);
+        timer.set(0,0);
+        timer.pause(5L*RATE,old);
+        assertFalse(timer.paused());
+        assertEquals(Long.MAX_VALUE,timer.framesLeft(0));
+    }
+
     @Test public void offByDefaultAndCancellingLeavesTheMetronomeRunning(){
         timer.restart();
         assertEquals(0,timer.duration());

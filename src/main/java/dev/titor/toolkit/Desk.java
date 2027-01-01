@@ -87,6 +87,7 @@ public final class Desk extends Activity {
     PitchPage pitchPage;
     Button transport,inputButton;
     private TimerControl timer;
+    Runnable refreshUpdates;
     final Handler ui=new Handler(Looper.getMainLooper());
     Toolkit app;
     Engine engine;
@@ -107,7 +108,9 @@ public final class Desk extends Activity {
     private boolean front;
     private final BroadcastReceiver unplugged=new BroadcastReceiver(){
         @Override public void onReceive(Context ctx,Intent event){
-            if(engine.mode!=PLAY&&AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(event.getAction()))engine.stop();
+            if(engine.mode==PLAY||!AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(event.getAction()))return;
+            if(engine.mode==CLICK)engine.pauseOrStopClick();
+            else engine.stop();
         }
     };
     private Engine.Mode refreshMode;
@@ -139,7 +142,7 @@ public final class Desk extends Activity {
         preset=prefs.getInt("preset",1);reference=prefs.getInt("reference",440);
         tuning=new Tuning(this);engine.gap=prefs.getInt("gap",0);
         engine.countIn=prefs.getInt("countIn",0);
-        engine.timer.set(prefs.getInt("timerSeconds",0),0);
+        if(engine.mode!=CLICK&&!engine.timer.paused())engine.timer.set(prefs.getInt("timerSeconds",0),0);
         setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         root=column(); root.setBackgroundColor(BG);
         if(Build.VERSION.SDK_INT>=30)getWindow().setDecorFitsSystemWindows(false);
@@ -193,10 +196,10 @@ public final class Desk extends Activity {
                 .setPositiveButton(R.string.reload_pitchtrace,(a,b)->pitchPage.reload()).setNegativeButton("Cancel",null).show();
             return;
         }
-        if((target==1||target==2||target==PITCH)&&engine.mode==CLICK)engine.stop();
+        if(target==1||target==2||target==PITCH)engine.pauseOrStopClick();
         if(pitchPage!=null){pitchPage.close();pitchPage=null;}
         studio.detach();book.detach();
-        inputButton=null;tab=target;face=null;transport=null;mixDock=null;timer=null;
+        inputButton=null;tab=target;face=null;transport=null;mixDock=null;timer=null;refreshUpdates=null;
         stage.removeAllViews();
         navigation.draw();
         if(tab==PITCH){pitchPage=new PitchPage(this);pitchPage.open();sync();return;}
@@ -248,8 +251,14 @@ public final class Desk extends Activity {
         }
         if(library!=null)library.syncTempo();
         if(timer!=null)timer.refresh();
-        if(transport!=null)transport.setText(tab==1?(engine.mode==TUNE?"Stop listening":"Start microphone"):
-                (engine.mode==CLICK?"■   Stop":"▶   Start"));
+        if(transport!=null){
+            if(tab==1)transport.setText(engine.mode==TUNE?"Stop listening":"Start microphone");
+            else{
+                String action=clickLabel();
+                transport.setText(narrowLabels()?action:getString(R.string.click_action,clickSymbol(),action));
+                transport.setContentDescription(getString(R.string.click_description,action));
+            }
+        }
         root.setKeepScreenOn(running&&engine.mode!=PLAY);
         if(face!=null)face.invalidate();
     }
@@ -268,8 +277,15 @@ public final class Desk extends Activity {
         sync();
         if(studio.visible()){studio.refresh();studio.updateTransport();}
     }
+    String clickSymbol(){
+        return engine.mode!=CLICK?"▶":engine.timer.duration()>0?"Ⅱ":"■";
+    }
+    String clickLabel(){
+        if(engine.mode==CLICK)return getString(engine.timer.duration()>0?R.string.click_pause:R.string.click_stop);
+        return getString(engine.timer.paused()?R.string.click_resume:R.string.click_start);
+    }
     void click(){
-        if(engine.mode==CLICK)engine.stop();
+        if(engine.mode==CLICK)engine.pauseOrStopClick();
         else if(engine.mode==IDLE){engine.start(CLICK,Collections.emptyList(),null);sync();}
     }
     // A foreground process can die before onStop. Coalesce only continuous drags.
@@ -323,6 +339,10 @@ public final class Desk extends Activity {
     }
     void metronome(){
         timer=new TimerControl(this);
+        transport=button("",modern?BRASS:TEXT,this::click);
+        pad(transport,3,2);
+        transport.setMaxLines(1);
+        transport.setAutoSizeTextTypeUniformWithConfiguration(11,modern?14:15,1,android.util.TypedValue.COMPLEX_UNIT_SP);
         LinearLayout card=body;
         if(modern){
             LinearLayout top=row();
@@ -346,7 +366,6 @@ public final class Desk extends Activity {
         expand(controls,button("+ 1",TILE,()->tempo(engine.bpm+1)));
         card.addView(controls);
         if(modern){
-            transport=button("Start",BRASS,this::click);
             LinearLayout rhythm=row();
             expand(rhythm,button(engine.beats+" beats   ▾",PANEL,()->choose("Beats per bar",new String[]{"1","2","3","4","5","6","7","8","9","10","11","12"},i->{engine.beats=i+1;refreshRhythm();})));
             expand(rhythm,button(Signal.VOICES[engine.voice]+"   ▾",PANEL,()->choose("Click sound",Signal.VOICES,i->{engine.voice=i;refreshRhythm();})),1.25f);
@@ -365,7 +384,7 @@ public final class Desk extends Activity {
             add(body,practice,2);
             return;
         }
-        LinearLayout play=row();transport=button("Start",TEXT,this::click);
+        LinearLayout play=row();
         Button songs=button("Song tempos",TILE,()->{library.browser=false;book.page=Notebook.FRETBOOK;show(3);});
         songs.setTextSize(13);pad(songs,3,2);
         expand(play,transport);expand(play,timer.button);expand(play,songs,1.2f);
@@ -397,14 +416,12 @@ public final class Desk extends Activity {
     private Button countInButton(){
         String[] labels={"Off","1 bar","2 bars","3 bars","4 bars"};
         String text="Count-in"+(narrowLabels()?" ":" · ")+labels[engine.countIn].replace(' ','\u00a0')+"\u00a0▾";
-        Button b=button(text,TILE,()->choose("Count-in before Start",labels,i->{
+        return timer.countIn(text,()->choose("Count-in before Start",labels,i->{
             engine.countIn=i;
             prefs.edit().putInt("countIn",i).apply();
             if(engine.mode==CLICK)toast("Count-in applies on the next start.");
             show(0);
         }));
-        b.setTextSize(13);pad(b,3,2);
-        return b;
     }
     void practice(){add(body,practiceButton(),8);}
     Button practiceButton(){
@@ -476,6 +493,7 @@ public final class Desk extends Activity {
         version.setPaddingRelative(dp(12),0,0,0);
         expand(identity,version);
         about.addView(identity);
+        app.updates.settings(this,about);
         if(modern){
             add(about,button("Piano credits",PANEL,()->new AlertDialog.Builder(this).setTitle("Piano credits")
                 .setMessage("Salamander Grand Piano by Alexander Holm via Tone.js. Trimmed, retuned and faded.\nhttps://tonejs.github.io/audio/salamander/\nhttps://creativecommons.org/licenses/by/3.0/")
@@ -747,15 +765,19 @@ public final class Desk extends Activity {
     @Override protected void onResume(){
         super.onResume();resumed=true;
         startTunerIfReady();
+        app.updates.foreground(true);
     }
     @Override protected void onPause(){
+        app.updates.foreground(false);
         resumed=false;super.onPause();
     }
     protected void onStop(){
         if(tab==1&&engine.mode==TUNE&&!engine.stopped)pendingTunerStart=autoTuner();
         if(pitchPage!=null){pitchPage.close();pitchPage=null;}
         book.flush();studio.flush();
-        front=false;ui.removeCallbacks(refresh);unregisterReceiver(unplugged);if(engine.mode!=PLAY&&engine.mode!=RECORD)engine.stop();
+        front=false;ui.removeCallbacks(refresh);unregisterReceiver(unplugged);
+        if(engine.mode==CLICK)engine.pauseOrStopClick();
+        else if(engine.mode!=PLAY&&engine.mode!=RECORD)engine.stop();
         ui.removeCallbacks(saveControls);
         saveControls.run();
         super.onStop();

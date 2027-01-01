@@ -28,6 +28,7 @@ final class Backup {
             d.toast("Could not switch libraries.");return;
         }
         d.engine.selectedInput=MicInput.load(d.engine.audio,d.app.store("desk"));
+        d.engine.timer.set(d.app.store("desk").getInt("timerSeconds",0),0);
         d.recreate();
     }
     static void libraries(Desk d){

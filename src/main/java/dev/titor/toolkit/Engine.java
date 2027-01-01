@@ -38,6 +38,12 @@ final class Engine {
     }
     volatile int gap,countIn,countdown;
     final MetronomeTimer timer=new MetronomeTimer(SystemClock::elapsedRealtime);
+    private volatile boolean pauseClick;
+    void pauseOrStopClick(){
+        if(mode!=Mode.CLICK)return;
+        if(timer.duration()>0)pauseClick=true;
+        else stop();
+    }
     volatile boolean silentBar;
     volatile double pitch,phase;
     private volatile PitchTracker.Target target=new PitchTracker.Target(440,-1,new int[0]);
@@ -96,7 +102,7 @@ final class Engine {
     }
     private void start(Mode next,List<Timeline.Take> tracks,File file,boolean preview){
         if(mode!=Mode.IDLE)return;
-        pendingSeek=-1;duration=0;loops=0;
+        pendingSeek=-1;duration=0;loops=0;pauseClick=false;
         if(next==Mode.PLAY)duration=Timeline.duration(tracks,false);
         mode=next;stopped=false;position=0;beat=-1;pitch=0;
         // A live tuner selection can change while the old recorder winds down.
@@ -244,8 +250,12 @@ final class Engine {
         long frame=0;
         Signal.Monitor priorClick=null;
         speaker.play();
-        if(next==Mode.CLICK)timer.restart();
+        if(next==Mode.CLICK)pulse=timer.start(pulse);
         while(!stopped){
+            if(next==Mode.CLICK&&pauseClick){
+                timer.pause(frame,pulse);
+                break;
+            }
             long left=next==Mode.CLICK?timer.framesLeft(frame):Long.MAX_VALUE;
             if(left==0)break;
             int frames=(int)Math.min(BLOCK,left);

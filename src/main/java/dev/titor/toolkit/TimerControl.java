@@ -14,6 +14,8 @@ final class TimerControl {
     final Button button;
     private final Desk d;
     private final Engine engine;
+    private Button lead;
+    private String leadLabel;
     private int shown=-1;
 
     TimerControl(Desk desk){
@@ -22,9 +24,26 @@ final class TimerControl {
         button.setTextSize(13);d.pad(button,3,2);
     }
 
+    Button countIn(String label,Runnable edit){
+        leadLabel=label;
+        lead=d.button(label,d.TILE,()->{
+            if(engine.timer.paused()){
+                engine.timer.restart();
+                d.sync();
+            }else edit.run();
+        });
+        lead.setTextSize(13);d.pad(lead,3,2);
+        return lead;
+    }
+
     void refresh(){
         MetronomeTimer timer=engine.timer;
-        int seconds=engine.mode==Engine.Mode.CLICK&&engine.position>0?timer.secondsLeft(engine.position):timer.duration();
+        if(lead!=null){
+            String label=timer.paused()?d.getString(R.string.timer_reset):leadLabel;
+            if(!label.contentEquals(lead.getText()))lead.setText(label);
+        }
+        int seconds=timer.paused()||engine.mode==Engine.Mode.CLICK&&engine.position>0
+                ?timer.secondsLeft(engine.position):timer.duration();
         if(seconds==shown)return;
         shown=seconds;
         String value=timer.duration()==0?d.getString(R.string.timer_off):MetronomeTimer.time(seconds);
@@ -37,7 +56,7 @@ final class TimerControl {
         sheet.dismiss();
         engine.timer.set(seconds,engine.mode==Engine.Mode.CLICK?engine.position:0);
         d.prefs.edit().putInt("timerSeconds",seconds).apply();
-        refresh();
+        d.sync();
     }
 
     private EditText field(LinearLayout row,int title,int value){

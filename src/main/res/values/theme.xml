@@ -1,5 +1,17 @@
 <resources>
  <string name="app_name">Take18</string>
+ <string name="update_auto">Automatically check GitHub for updates</string>
+ <string name="update_check">Check for updates</string>
+ <string name="update_checking">Checking GitHub…</string>
+ <string name="update_current">Take18 is up to date</string>
+ <string name="update_failed">Couldn’t check GitHub for updates. Try again later.</string>
+ <string name="update_ready">Take18 %1$s is available</string>
+ <string name="update_download">Download APK</string>
+ <string name="update_downloading">Downloading Take18 %1$s to Downloads</string>
+ <string name="update_saved">Check your Downloads folder</string>
+ <string name="update_version">Download Take18 %1$s APK</string>
+ <string name="update_later">Not now</string>
+ <string name="update_copied">No browser found. APK link copied.</string>
  <color name="logo_background">#151615</color>
  <style name="Studio" parent="@android:style/Theme.Material.NoActionBar">
   <item name="android:windowBackground">#191918</item>
@@ -30,6 +42,13 @@
  <string name="include_notes">Include attached notes (%1$d)</string>
  <string name="playback_time">%1$s / %2$s</string>
  <string name="timer_title">Metronome timer</string>
+ <string name="click_action">%1$s  %2$s</string>
+ <string name="click_start">Start</string>
+ <string name="click_pause">Pause</string>
+ <string name="click_stop">Stop</string>
+ <string name="click_resume">Resume</string>
+ <string name="click_description">%1$s metronome</string>
+ <string name="timer_reset">Reset timer</string>
  <string name="timer_off">Off</string>
  <string name="timer_button">Timer %1$s\u00a0▾</string>
  <string name="timer_description">Metronome timer, %1$s</string>

@@ -110,10 +110,13 @@ final class Navigation {
             d.expand(line,tool(id,()->{close();go(id);}));
         }
         if(count%2!=0)d.expand(line,new Space(d));
-        String label=d.engine.mode!=IDLE?"Stop audio":d.tab==2?"Toggle headphone click":"▶  "+d.engine.bpm+" BPM";
+        String label=d.engine.mode==CLICK||d.engine.mode==IDLE&&d.engine.timer.paused()&&d.tab!=2?
+            d.getString(R.string.click_description,d.clickLabel()):
+            d.engine.mode!=IDLE?"Stop audio":d.tab==2?"Toggle headphone click":"▶  "+d.engine.bpm+" BPM";
         d.add(content,d.button(label,d.PANEL,()->{
             close();
-            if(d.engine.mode!=IDLE)d.engine.stop();
+            if(d.engine.mode==CLICK)d.click();
+            else if(d.engine.mode!=IDLE)d.engine.stop();
             else if(d.tab==2)d.studio.monitorClick();
             else d.click();
         }),8);

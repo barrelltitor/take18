@@ -19,6 +19,7 @@ public final class Toolkit extends Application {
     SharedPreferences store(String name){return getSharedPreferences(name+library(),0);}
     final Handler main=new Handler(Looper.getMainLooper());
     Desk desk;
+    AppUpdates updates;
     PlaybackService player;
     int project;
     boolean playingInSong,songMixerExpanded;
@@ -104,6 +105,7 @@ public final class Toolkit extends Application {
     private boolean engineIdle(){return engine.mode==IDLE;}
     @Override public void onCreate(){
         super.onCreate();
+        updates=new AppUpdates(this);
         SharedPreferences state=store("desk");
         String pending=state.getString("pendingFile","");
         if(!pending.isEmpty()){
